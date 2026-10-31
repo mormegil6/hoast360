@@ -7,6 +7,10 @@ class CardboardButton extends Button {
   constructor(player, options) {
     super(player, options);
 
+    // The button is only an icon; give it a name for the tooltip and for
+    // screen readers.
+    this.controlText('Enter or leave VR');
+
     // this.handleVrDisplayActivate_ = videojs.bind(this, this.handleVrDisplayActivate_);
     // this.handleVrDisplayDeactivate_ = videojs.bind(this, this.handleVrDisplayDeactivate_);
     // this.handleVrDisplayPresentChange_ = videojs.bind(this, this.handleVrDisplayPresentChange_);

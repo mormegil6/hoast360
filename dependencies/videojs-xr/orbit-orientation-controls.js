@@ -10,6 +10,11 @@
 //  - the heading and tilt steps are taken the short way round (wrapAngle)
 //  - the phone turns the view by its own motion; upstream multiplied it by
 //    1 + speed, which now sets only the drag rate for fingers and the mouse
+//  - halfView (VR180) limits the azimuth to what keeps the horizon filled: 90
+//    degrees minus the camera's current horizontal half field of view, recomputed
+//    every update, because the player's aspect and the zoom both change it.
+//    Upstream used a fixed +-45 degrees, which showed black on a wide player and
+//    left the picture's edges out of reach on a narrow one.
 
 import * as THREE from 'three';
 import { OrbitControls } from './OrbitControls.js';
@@ -91,12 +96,11 @@ class OrbitOrientationControls {
                 this.orientation.connect();
         }
 
-        // if projection is not full view
-        // limit the rotation angle in order to not display back half view
-        if (options.halfView) {
-            this.orbit.minAzimuthAngle = -Math.PI / 4;
-            this.orbit.maxAzimuthAngle = Math.PI / 4;
-        }
+        // if projection is not full view, limit the rotation so the back half
+        // is never shown (recomputed every update, see the header)
+        this.halfView = !!options.halfView;
+        if (this.halfView)
+            this.limitAzimuth_();
     }
 
     orientationNeedsPermission() {
@@ -108,6 +112,19 @@ class OrbitOrientationControls {
     enableOrientation() {
         if (this.orientation)
             this.orientation.connect();
+    }
+
+    limitAzimuth_() {
+        const cam = this.object;
+        const halfH = Math.atan(Math.tan(cam.fov * Math.PI / 360) * cam.aspect);
+        // The aspect is width over height and the player can report a zero
+        // size while it is still laying out (0 / 0 is NaN). A NaN limit would
+        // make OrbitControls clamp the azimuth to NaN and the camera would
+        // never recover, so keep the previous limits until the aspect is real.
+        if (!Number.isFinite(halfH)) return;
+        const lim = Math.max(0, Math.PI / 2 - halfH);
+        this.orbit.minAzimuthAngle = -lim;
+        this.orbit.maxAzimuthAngle = lim;
     }
 
     update() {
@@ -147,6 +164,8 @@ class OrbitOrientationControls {
             this.lastAngle_ = currentAngle;
         }
 
+        if (this.halfView)
+            this.limitAzimuth_();
         this.orbit.update();
     }
 

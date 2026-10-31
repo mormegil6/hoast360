@@ -1058,7 +1058,10 @@ export class HOAST360 {
         });
     }
 
-    async initialize(newMediaUrl, newIrUrl, newOrder) {
+    // newOptions.projection picks the movie screen: '360' (the default), '180'
+    // for VR180 mono or '180_LR' for VR180 side-by-side stereo. Unknown values
+    // fall back to '360'; see dependencies/videojs-xr/projection.js.
+    async initialize(newMediaUrl, newIrUrl, newOrder, newOptions) {
         // Not re-entrant on a live instance: the xr plugin keeps its scene when
         // the same <video> loads a new source (see init() in
         // dependencies/videojs-xr/plugin.js), so a second call would build no
@@ -1140,7 +1143,9 @@ export class HOAST360 {
             return;
         }
 
-        this.videoPlayer.xr();
+        // The projection has to reach the plugin before src() below: the scene
+        // is built on the first loadedmetadata.
+        this.videoPlayer.xr().setProjection(newOptions && newOptions.projection);
         console.log(this.videoPlayer);
         console.log(this.videoPlayer.xr());
 
@@ -1209,6 +1214,11 @@ export class HOAST360 {
         // work happens where the renderer is constructed, in the xr plugin.
         this._dprCorrectRendering = !qp.has('legacydpr');
         window.__hoastDprCorrect = this._dprCorrectRendering;
+
+        // ?legacyrot puts back the ambisonic rotation from before the pitch and
+        // roll sign fix (HoastRotator.updateRotationFromCamera), for an A/B by
+        // ear in a headset. The rotator reads it on every update.
+        window.__hoastLegacyRotation = qp.has('legacyrot');
 
         // Debug badge so a screen recording self-documents which build it is:
         // an A/V-sync experiment is worthless if you cannot tell which liveDelay

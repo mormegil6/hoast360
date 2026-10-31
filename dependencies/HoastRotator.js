@@ -137,11 +137,31 @@ export default class HOASTRotator {
         }
     }
 
+    // matrix4 is a column-major camera-to-world pose (camera.matrixWorld, or a
+    // WebXR view transform): columns 0, 1 and 2 are the camera's right, up and
+    // back axes in world space. The picture's world frame is front -Z, left -X,
+    // up +Y (dependencies/videojs-xr/projection.js), and ambisonics use x front,
+    // y left, z up. With T mapping world to ambisonic axes and R the camera
+    // rotation, the field the listener hears is the scene rotated by T R^T T^T:
+    //   [[ m10,  m8, -m9 ],
+    //    [  m2,  m0, -m1 ],
+    //    [ -m6, -m4,  m5 ]]
+    // The original matrix lacked the four minus signs: it built the same
+    // rotation in a frame turned 180 degrees in yaw, which leaves yaw exact and
+    // reverses pitch and roll. Looking 30 degrees up at a source put it 60
+    // degrees up instead of straight ahead, and tilting the head in a headset
+    // rolled the sound field the wrong way. ?legacyrot restores the old matrix
+    // for an A/B by ear (hoast360.js sets window.__hoastLegacyRotation). The
+    // switch is read on every call, but this method runs only when the view
+    // changes (a head or finger move, and every frame in a headset), so on a
+    // view that rests still a flip reaches the gains at the next view change.
     updateRotationFromCamera(matrix4) {
-        // console.log(matrix4);
-        this.rotMtx = jshlib.getSHrotMtx([[matrix4[10], matrix4[8], matrix4[9]], 
-                                          [matrix4[2], matrix4[0], matrix4[1]],
-                                          [matrix4[6], matrix4[4], matrix4[5]]], this.order);
+        const m = matrix4;
+        const legacy = typeof window !== 'undefined' && window.__hoastLegacyRotation === true;
+        const rot = legacy
+            ? [[m[10], m[8], m[9]], [m[2], m[0], m[1]], [m[6], m[4], m[5]]]
+            : [[m[10], m[8], -m[9]], [m[2], m[0], -m[1]], [-m[6], -m[4], m[5]]];
+        this.rotMtx = jshlib.getSHrotMtx(rot, this.order);
 
         // console.log(this.rotMtx);
 

@@ -12,8 +12,12 @@
 //  - the equirect sphere is tessellated 256x128 instead of the upstream 32x32:
 //    the coarse mesh made straight lines visibly bow (UV interpolation is linear
 //    across each quad while the equirect->sphere map is not), worst at the poles.
-//    Applies to ALL content, not just test cards. See the SphereBufferGeometry
-//    call below.
+//    Applies to ALL content, not just test cards. See sphereGeometry() in
+//    projection.js.
+//  - a `projection` option ('360' default, '180', '180_LR') selects the movie
+//    screen: the full sphere, a VR180 hemisphere, or VR180 side-by-side stereo
+//    with one hemisphere per eye. Built in projection.js; the 180 variants also
+//    turn on the controls' half-view azimuth limit for a dragged window view.
 //  - init() keeps the scene when loadedmetadata fires again on the same video
 //    element (a MediaSource re-attach); see the comment there.
 
@@ -21,6 +25,7 @@ import videojs from 'video.js';
 import WebXRPolyfill from 'webxr-polyfill';
 import * as THREE from 'three';
 import OrbitOrientationControls from './orbit-orientation-controls.js';
+import { buildMovieScreens, normalizeProjection, isHalfSphere } from './projection.js';
 import CanvasPlayerControls from './canvas-player-controls';
 import { isMobileTabletVRDevice } from '../UserAgentChecker.js';
 import './big-vr-play-button';
@@ -56,8 +61,13 @@ class Xr extends Plugin {
         this.options = videojs.mergeOptions(defaults, options);
         this.bigPlayButtonIndex_ = player.children().indexOf(player.getChild('BigPlayButton')) || 0;
 
+        // The polyfill's phone viewer looks up the device in an online list
+        // (https://dpdb.webvr.rocks/dpdb.json) by default. The package already
+        // carries a copy of that list, and a phone that is not in it gets
+        // generic measurements either way, so the request is switched off:
+        // it was the only thing this player asked a third-party host for.
         if (!navigator.xr)
-            this.polyfill_ = new WebXRPolyfill();
+            this.polyfill_ = new WebXRPolyfill({ cardboardConfig: { DPDB_URL: '' } });
 
         this.handleVrDisplayActivate_ = videojs.bind(this, this.handleVrDisplayActivate_);
         this.handleVrDisplayDeactivate_ = videojs.bind(this, this.handleVrDisplayDeactivate_);
@@ -113,10 +123,27 @@ class Xr extends Plugin {
     }
 
     handleVrDisplayDeactivate_() {
-        this.currentSession.end();
+        if (this.currentSession) this.currentSession.end();
+    }
+
+    // Leave VR from code, for a page that wants to hand the person back to the
+    // flat page when a run is over. Does nothing outside a session.
+    exitXr() {
+        if (this.currentSession) {
+            try { this.currentSession.end(); } catch (e) { /* already ended */ }
+        }
     }
 
     onXRSessionEnd_() {
+        // A session can end without the button: the headset's own menu, or the
+        // page calling exitXr(). The button flipped its flag when it was
+        // pressed and would otherwise keep believing VR is on, so the next
+        // press asked to leave a session that no longer existed and entering
+        // VR a second time never worked.
+        try {
+            const btn = this.player.controlBar.getChild('CardboardButton');
+            if (btn) btn.active_ = false;
+        } catch (e) { /* button already gone */ }
         if (this.animationFrameId_ && this.currentSession) {
             this.currentSession.cancelAnimationFrame(this.animationFrameId_);
             this.animationFrameId_ = 0;
@@ -158,6 +185,13 @@ class Xr extends Plugin {
         } else {
             this.player.pause();
         }
+    }
+
+    // Select the movie screen ('360', '180', '180_LR'; see projection.js). Takes
+    // effect when the scene is built: on the first loadedmetadata after the
+    // plugin is created or reset(). Call it before the source is set.
+    setProjection(projection) {
+        this.options.projection = normalizeProjection(projection);
     }
 
     // request the iOS 13+ DeviceOrientation permission and attach the sensor;
@@ -301,32 +335,12 @@ class Xr extends Plugin {
         this.videoTexture.magFilter = THREE.LinearFilter;
         this.videoTexture.format = THREE.RGBFormat;
 
-        const position = { x: 0, y: 0, z: 0 };
-
-        if (this.scene) {
-            this.scene.remove(this.movieScreen);
-        }
-
-        // 360 equirectangular projection.
-        //
-        // Segment count matters more than it looks. UV interpolation across a
-        // quad is LINEAR, but the equirect->sphere mapping is not, so every
-        // quad bends whatever straight line crosses it. At the stock 32x32 a
-        // quad spans 11.25 deg of azimuth and the error is plainly visible on
-        // a test card: grid lines and colour-bar edges visibly undulate, worst
-        // at the poles where the azimuth segments converge into thin slivers
-        // (which is why the DOWN view looked the worst). 256x128 puts a quad
-        // at ~1.4 deg, cutting the error by roughly the square of that ratio,
-        // for 65k triangles - nothing for any GPU that is already decoding 8K.
-        this.movieGeometry = new THREE.SphereBufferGeometry(256, 256, 128);
-        this.movieMaterial = new THREE.MeshBasicMaterial({ map: this.videoTexture, side: THREE.BackSide });
-
-        this.movieScreen = new THREE.Mesh(this.movieGeometry, this.movieMaterial);
-        this.movieScreen.position.set(position.x, position.y, position.z);
-
-        this.movieScreen.scale.x = -1;
-        this.movieScreen.quaternion.setFromAxisAngle({ x: 0, y: 1, z: 0 }, -Math.PI / 2);
-        this.scene.add(this.movieScreen);
+        // One mesh for the 360 sphere and VR180 mono, two (one per eye, on
+        // layers 1 and 2) for VR180 side by side. See projection.js.
+        this.projection_ = normalizeProjection(this.options.projection);
+        this.movieScreens = buildMovieScreens(THREE, this.projection_, this.videoTexture);
+        this.movieScreen = this.movieScreens[0];
+        this.movieScreens.forEach((mesh) => this.scene.add(mesh));
 
         this.player.removeChild('BigPlayButton');
         this.player.addChild('BigVrPlayButton', {}, this.bigPlayButtonIndex_);
@@ -376,13 +390,18 @@ class Xr extends Plugin {
 
         if (!this.controls3d) {
             // self.controls3d = new OrbitControls(self.camera, self.renderedCanvas);
+            const orientation = this.options.orientation !== undefined ?
+                !!this.options.orientation : isMobileTabletVRDevice();
             const options = {
                 camera: this.camera,
                 canvas: this.renderedCanvas,
-                // check if its a half sphere view projection
-                halfView: false,
-                orientation: this.options.orientation !== undefined ?
-                    !!this.options.orientation : isMobileTabletVRDevice()
+                // A VR180 hemisphere has nothing behind the viewer, so a dragged
+                // window view is kept turned towards the picture. Not while the
+                // gyro steers: the controls integrate its deltas, so a stop would
+                // shift the picture away from where the phone points, and a
+                // headset never clamps either.
+                halfView: isHalfSphere(this.projection_) && !orientation,
+                orientation: orientation
             };
 
             this.controls3d = new OrbitOrientationControls(options);
