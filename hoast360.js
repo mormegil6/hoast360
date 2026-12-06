@@ -393,7 +393,19 @@ export class HOAST360 {
         // not carry across node boundaries - which clicks at every segment
         // junction on the WASM feed (heard on Safari, 2026-08-25). One
         // context-level resample to the device is continuous and silent.
-        try { this.context = new AudioContext({ sampleRate: 48000 }); }
+        //
+        // On phones and headsets the context also asks for a 'balanced'
+        // output buffer instead of the default 'interactive' one. On a Galaxy
+        // S25 in Chrome 158, playing to Bluetooth earbuds, the default is a
+        // 3 ms buffer and the audio thread missed it 12 times in 73 s: each
+        // miss is a 3 ms gap, heard as a small crackle. 'balanced' gave a
+        // 20 ms buffer and no miss in 65 s (2026-12-06, the context's
+        // playbackStats). The feed already places the sound by outputLatency,
+        // so the picture stays in sync; what the larger buffer costs is 17 ms
+        // more between a turn of the head and the sound.
+        const ctxOptions = { sampleRate: 48000 };
+        if (isMobileTabletVRDevice()) ctxOptions.latencyHint = 'balanced';
+        try { this.context = new AudioContext(ctxOptions); }
         catch (e) { this.context = new AudioContext(); }
         console.log(this.context);
 
