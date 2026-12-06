@@ -9,9 +9,10 @@
 //    starts over from the next reading after an XR session
 //  - the heading and tilt steps are taken the short way round (wrapAngle)
 //  - the tilt step comes from the elevation of the phone's look direction and
-//    the heading step from its azimuth (blended into upstream's Quat2Angle
-//    heading near the poles); upstream used Quat2Angle's heading and bank,
-//    which a turn of the phone about its screen also moves
+//    the heading follows its azimuth (blended into upstream's Quat2Angle
+//    heading near the poles), so a look over the top turns the view to the
+//    back; upstream used Quat2Angle's heading and bank, which a turn of the
+//    phone about its screen also moves
 //  - the phone turns the view by its own motion; upstream multiplied it by
 //    1 + speed, which now sets only the drag rate for fingers and the mouse
 //  - halfView (VR180) limits the azimuth to what keeps the horizon filled: 90
@@ -75,6 +76,13 @@ function wrapAngle(a) {
     else if (a <= -Math.PI) a += 2 * Math.PI;
     return a;
 }
+
+// Within 15 degrees of a pole the heading is not pulled onto the look's
+// azimuth at all (see update()). A phone lying on a desk is a degree or two off
+// flat in some direction, so its look's azimuth points wherever the desk
+// leans; a pull there, however weak, turned the view and the sound field by up
+// to 90 degrees over half a minute while the phone lay still.
+const POLE_CAP_W = Math.cos(75 * Math.PI / 180) ** 2;
 
 class OrbitOrientationControls {
     constructor(options) {
@@ -159,7 +167,15 @@ class OrbitOrientationControls {
             if (typeof this.lastAngle_ === 'undefined') {
                 this.lastAngle_ = currentAngle;
                 this.lastEl_ = el;
-                this.lastAz_ = az;
+                // The heading's zero is the azimuth the phone faces: its
+                // look's azimuth, which a phone lying flat does not have, so
+                // its top edge's azimuth takes over towards the poles (the two
+                // agree for a phone held level, whatever its tilt).
+                const up = new THREE.Vector3(0, 1, 0).applyQuaternion(quat);
+                const gx = look.x * Math.cos(el) - up.x * Math.sin(el);
+                const gz = look.z * Math.cos(el) - up.z * Math.sin(el);
+                this.headRef_ = Math.atan2(-gx, -gz);
+                this.head_ = 0;
                 const offset = this.object.position.clone().sub(this.orbit.target);
                 const phi = Math.acos(THREE.MathUtils.clamp(offset.y / offset.length(), -1, 1));
                 this.orbit.rotateUp(phi - (Math.PI / 2 + el));
@@ -167,22 +183,31 @@ class OrbitOrientationControls {
 
             // The tilt step is the change in elevation, which stays within
             // +-90 degrees, so a look past a pole and back ends where it
-            // started. The heading step is the change in azimuth near the
-            // horizon, blended by cos^2(elevation) into the change in
-            // Quat2Angle's heading near the poles, where the azimuth of a look
-            // straight up or down is undefined and Quat2Angle's heading (the
-            // azimuth of the phone's right edge) is not. Quat2Angle's heading
-            // and bank alone moved the view when the phone turned about its
-            // screen: until the browser reported the new screen angle, a turn
-            // to landscape swung the view sideways and towards a pole, and
-            // could leave the tilt off for good.
+            // started. The heading (head_, the part of the orbit's azimuth the
+            // phone has turned) is pulled onto the look's azimuth with a
+            // weight that falls with cos^2(elevation) from 1 at the horizon to
+            // 0 at 15 degrees from a pole (POLE_CAP_W). Near the poles, where
+            // the azimuth of a look straight up or down is undefined, it moves
+            // with Quat2Angle's heading (the azimuth of the phone's right
+            // edge), weighted 1 - cos^2(elevation). A look over the top flips the
+            // look's azimuth by 180 degrees, and the pull carries the view
+            // round to the back as the phone comes down the other side. Taking
+            // only the change in azimuth, blended the same way, dropped that
+            // flip, as it happens where the weight is zero: the view came back
+            // down to the front. Quat2Angle's heading and bank alone moved the
+            // view when the phone turned about its screen: until the browser
+            // reported the new screen angle, a turn to landscape swung the
+            // view sideways and towards a pole, and could leave the tilt off
+            // for good.
             const w = Math.cos(el) * Math.cos(el);
-            this.orbit.rotateLeft(w * wrapAngle(this.lastAz_ - az) +
-                (1 - w) * wrapAngle(this.lastAngle_.z - currentAngle.z));
+            const wp = Math.max(0, (w - POLE_CAP_W) / (1 - POLE_CAP_W));
+            const step = (1 - w) * wrapAngle(currentAngle.z - this.lastAngle_.z) +
+                wp * wrapAngle(az - this.headRef_ - this.head_);
+            this.head_ += step;
+            this.orbit.rotateLeft(-step);
             this.orbit.rotateUp(this.lastEl_ - el);
             this.lastAngle_ = currentAngle;
             this.lastEl_ = el;
-            this.lastAz_ = az;
         }
 
         if (this.halfView)
