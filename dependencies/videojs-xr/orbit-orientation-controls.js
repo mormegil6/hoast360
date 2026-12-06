@@ -8,6 +8,10 @@
 //    sets the view's elevation to the phone's, keeping its heading; enable()
 //    starts over from the next reading after an XR session
 //  - the heading and tilt steps are taken the short way round (wrapAngle)
+//  - the tilt step comes from the elevation of the phone's look direction and
+//    the heading step from its azimuth (blended into upstream's Quat2Angle
+//    heading near the poles); upstream used Quat2Angle's heading and bank,
+//    which a turn of the phone about its screen also moves
 //  - the phone turns the view by its own motion; upstream multiplied it by
 //    1 + speed, which now sets only the drag rate for fingers and the mouse
 //  - halfView (VR180) limits the azimuth to what keeps the horizon filled: 90
@@ -141,27 +145,44 @@ class OrbitOrientationControls {
             const quat = this.orientation.object.quaternion;
             const currentAngle = Quat2Angle(quat.x, quat.y, quat.z, quat.w);
 
-            // The first real reading seeds the last angle. The view keeps its
+            // Where the phone points: the elevation and azimuth of its look
+            // direction. Turning the phone about its own screen (portrait to
+            // landscape) moves neither of them.
+            const look = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
+            const el = Math.asin(THREE.MathUtils.clamp(look.y, -1, 1));
+            const az = Math.atan2(-look.x, -look.z);
+
+            // The first real reading seeds the last angles. The view keeps its
             // heading (the video's front unless a finger moved it) and takes
             // the elevation the phone actually points at, so an upright phone
             // starts at the horizon; from then on it follows the phone 1:1.
             if (typeof this.lastAngle_ === 'undefined') {
                 this.lastAngle_ = currentAngle;
-                const look = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
+                this.lastEl_ = el;
+                this.lastAz_ = az;
                 const offset = this.object.position.clone().sub(this.orbit.target);
                 const phi = Math.acos(THREE.MathUtils.clamp(offset.y / offset.length(), -1, 1));
-                this.orbit.rotateUp(phi - (Math.PI / 2 + Math.asin(THREE.MathUtils.clamp(look.y, -1, 1))));
+                this.orbit.rotateUp(phi - (Math.PI / 2 + el));
             }
 
-            // The steps are the change in Quat2Angle's heading and bank, which
-            // follow the look direction only while the phone is held the way
-            // its screen is turned and the bank stays within +-90 degrees.
-            // Turning the phone to landscape swings the view until the browser
-            // reports the new screen angle, and tilting past a pole leaves the
-            // view off by the overshoot until a drag brings it back.
-            this.orbit.rotateLeft(wrapAngle(this.lastAngle_.z - currentAngle.z));
-            this.orbit.rotateUp(wrapAngle(this.lastAngle_.y - currentAngle.y));
+            // The tilt step is the change in elevation, which stays within
+            // +-90 degrees, so a look past a pole and back ends where it
+            // started. The heading step is the change in azimuth near the
+            // horizon, blended by cos^2(elevation) into the change in
+            // Quat2Angle's heading near the poles, where the azimuth of a look
+            // straight up or down is undefined and Quat2Angle's heading (the
+            // azimuth of the phone's right edge) is not. Quat2Angle's heading
+            // and bank alone moved the view when the phone turned about its
+            // screen: until the browser reported the new screen angle, a turn
+            // to landscape swung the view sideways and towards a pole, and
+            // could leave the tilt off for good.
+            const w = Math.cos(el) * Math.cos(el);
+            this.orbit.rotateLeft(w * wrapAngle(this.lastAz_ - az) +
+                (1 - w) * wrapAngle(this.lastAngle_.z - currentAngle.z));
+            this.orbit.rotateUp(this.lastEl_ - el);
             this.lastAngle_ = currentAngle;
+            this.lastEl_ = el;
+            this.lastAz_ = az;
         }
 
         if (this.halfView)
