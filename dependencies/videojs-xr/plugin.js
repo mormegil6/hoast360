@@ -15,7 +15,7 @@
 //    Applies to ALL content, not just test cards. See sphereGeometry() in
 //    projection.js.
 //  - a `projection` option ('360' default, '180', '180_LR') selects the movie
-//    screen: the full sphere, a VR180 hemisphere, or VR180 side-by-side stereo
+//    screen: the full sphere, a 180-degree hemisphere, or VR180 side-by-side stereo
 //    with one hemisphere per eye. Built in projection.js; the 180 variants also
 //    turn on the controls' half-view azimuth limit for a dragged window view.
 //  - init() keeps the scene when loadedmetadata fires again on the same video
@@ -335,7 +335,7 @@ class Xr extends Plugin {
         this.videoTexture.magFilter = THREE.LinearFilter;
         this.videoTexture.format = THREE.RGBFormat;
 
-        // One mesh for the 360 sphere and VR180 mono, two (one per eye, on
+        // One mesh for the 360 sphere and the 180 mono screen, two (one per eye, on
         // layers 1 and 2) for VR180 side by side. See projection.js.
         this.projection_ = normalizeProjection(this.options.projection);
         this.movieScreens = buildMovieScreens(THREE, this.projection_, this.videoTexture);
@@ -395,7 +395,7 @@ class Xr extends Plugin {
             const options = {
                 camera: this.camera,
                 canvas: this.renderedCanvas,
-                // A VR180 hemisphere has nothing behind the viewer, so a dragged
+                // A 180-degree hemisphere has nothing behind the viewer, so a dragged
                 // window view is kept turned towards the picture. Not while the
                 // gyro steers: the controls integrate its deltas, so a stop would
                 // shift the picture away from where the phone points, and a

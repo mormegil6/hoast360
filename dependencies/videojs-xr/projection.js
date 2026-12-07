@@ -3,10 +3,12 @@
 //
 //  '360'    full equirectangular sphere, one mesh on layer 0, seen by every
 //           camera. Built exactly as before this module existed.
-//  '180'    VR180 mono: the frame is one half-equirect image covering the front
-//           hemisphere, 180 degrees across and 180 degrees top to bottom.
-//  '180_LR' VR180 stereo, side by side: the left half of the frame is the left
-//           eye's hemisphere and the right half the right eye's. Each half gets
+//  '180'    180 degrees, mono: the frame is one half-equirect image
+//           covering the front hemisphere, 180 degrees across and 180
+//           degrees top to bottom.
+//  '180_LR' VR180 (180 degrees in stereo), side by side: the left half of
+//           the frame is the left eye's hemisphere and the right half the
+//           right eye's. Each half gets
 //           its own mesh on its own layer. three.js's WebXR cameras render layer
 //           1 to the left eye and layer 2 to the right eye (WebXRManager:
 //           cameraL.layers.enable(1), cameraR.layers.enable(2)), and the

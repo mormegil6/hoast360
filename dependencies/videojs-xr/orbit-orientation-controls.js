@@ -15,7 +15,7 @@
 //    phone about its screen also moves
 //  - the phone turns the view by its own motion; upstream multiplied it by
 //    1 + speed, which now sets only the drag rate for fingers and the mouse
-//  - halfView (VR180) limits the azimuth to what keeps the horizon filled: 90
+//  - halfView (both 180-degree screens) limits the azimuth to what keeps the horizon filled: 90
 //    degrees minus the camera's current horizontal half field of view, recomputed
 //    every update, because the player's aspect and the zoom both change it.
 //    Upstream used a fixed +-45 degrees, which showed black on a wide player and
