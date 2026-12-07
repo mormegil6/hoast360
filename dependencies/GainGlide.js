@@ -26,16 +26,16 @@
 // 5.3 ms more lag behind the view in every browser.
 //
 // While the context is not running (before the first play, paused, or iOS's
-// 'interrupted'), nothing removes past automation events, and every write added
-// one per gain, 83 a view update for the rotator, for as long as a paused phone
-// kept moving. Then each write replaces the gain's events with the one value
-// instead. No sound is rendered, so the cancel
+// 'interrupted'), nothing removes past automation events, so a glide per write
+// would pile up one event per gain, 83 a view update for the rotator, for as
+// long as a paused phone kept moving. There each write replaces the gain's
+// events with the one value instead. No sound is rendered, so the cancel
 // cannot glitch, and the gains are right when the sound starts.
 
 // a change is 90 % done in about 13 ms, well inside one 60 Hz view update
 export const GAIN_TIME_CONSTANT_S = 1 / 180;
 // After the last update, each gain is set to its target once more as a value
-// (see settle): 100 ms is 18 time constants, long after the glide converged.
+// (see settle_): 100 ms is 18 time constants, long after the glide converged.
 // A gain whose automation ends in a glide stays on the per-sample path for good,
 // even with the view still, which costs CPU in every browser and most in
 // Firefox; as a SetValue it is a constant again, with no audible change.
@@ -55,6 +55,7 @@ export default class GainGlide {
         this.forEachGain = forEachGain;
         this.pending_ = false;
         this.settleTimer_ = undefined;
+        this.lastStart_ = 0;
     }
 
     // The matrix changed. Several changes in one task are written once, with
@@ -67,15 +68,14 @@ export default class GainGlide {
         nextMicrotask(() => {
             this.pending_ = false;
             if (this.ctx.state !== 'running') {
-                const t = this.ctx.currentTime;
-                this.forEachGain((param, v) => {
-                    param.cancelScheduledValues(t);
-                    param.setValueAtTime(v, t);
-                });
+                this.replace_();
                 return;
             }
-            const t = ctxTime + (performance.now() - readAt) / 1000 +
-                START_LEAD_FRAMES / this.ctx.sampleRate;
+            // never before the previous glide: the estimate can come out earlier
+            // than the last one, and the older target would then be applied last
+            const t = Math.max(this.lastStart_, ctxTime + (performance.now() - readAt) / 1000 +
+                START_LEAD_FRAMES / this.ctx.sampleRate);
+            this.lastStart_ = t;
             this.forEachGain((param, v) => param.setTargetAtTime(v, t, GAIN_TIME_CONSTANT_S));
             clearTimeout(this.settleTimer_);
             this.settleTimer_ = setTimeout(() => this.settle_(), GAIN_SETTLE_MS);
@@ -83,7 +83,23 @@ export default class GainGlide {
     }
 
     settle_() {
+        // a context stopped before audio time reached the last glide's start
+        // would otherwise keep that glide after the value
+        if (this.ctx.state !== 'running') {
+            this.replace_();
+            return;
+        }
         const t = this.ctx.currentTime;
         this.forEachGain((param, v) => param.setValueAtTime(v, t));
+    }
+
+    // replace each gain's events with its value, for a context that is not running
+    replace_() {
+        const t = this.ctx.currentTime;
+        this.lastStart_ = 0;
+        this.forEachGain((param, v) => {
+            param.cancelScheduledValues(t);
+            param.setValueAtTime(v, t);
+        });
     }
 }
