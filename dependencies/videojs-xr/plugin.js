@@ -499,9 +499,12 @@ class Xr extends Plugin {
             this.player.removeChild('BigVrPlayButton');
         }
 
-        // remove the cardboard button
-        if (this.player.getChild('CardboardButton')) {
-            this.player.controlBar.removeChild('CardboardButton');
+        // remove the cardboard button: it lives in the control bar, and a removed
+        // component keeps listening to the player until it is disposed
+        const cardboardButton = this.player.controlBar.getChild('CardboardButton');
+        if (cardboardButton) {
+            this.player.controlBar.removeChild(cardboardButton);
+            cardboardButton.dispose();
         }
 
         // reset the video element style so that it will be displayed
