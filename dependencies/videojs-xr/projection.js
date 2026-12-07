@@ -14,6 +14,11 @@
 //           cameraL.layers.enable(1), cameraR.layers.enable(2)), and the
 //           window camera in plugin.js enables layer 1, so a flat screen shows
 //           the left eye.
+//  '360_TB' 360 degrees in stereo, top and bottom: the top half of the frame is
+//           the left eye's full sphere and the bottom half the right eye's,
+//           each an ordinary 2:1 equirect, so the frame is square. This is the
+//           layout YouTube asks for in a stereo 360 upload. Each half gets its
+//           own mesh on layers 1 and 2, the same way as '180_LR'.
 //
 // Orientation is the same for every projection: the centre of the image is
 // straight ahead (-Z, where the window camera and a WebXR session both start
@@ -22,7 +27,7 @@
 // this same frame), so keeping the image centre at -Z keeps picture and sound
 // aligned exactly as on the 360 path.
 
-export const PROJECTIONS = ['360', '180', '180_LR'];
+export const PROJECTIONS = ['360', '180', '180_LR', '360_TB'];
 
 // Spellings accepted from a URL or a caller. Anything else falls back to '360',
 // so a mistyped parameter plays the ordinary stream instead of breaking it.
@@ -34,7 +39,11 @@ const ALIASES = {
     '180_lr': '180_LR',
     '180lr': '180_LR',
     '180sbs': '180_LR',
-    'vr180': '180_LR'
+    'vr180': '180_LR',
+    '360_tb': '360_TB',
+    '360tb': '360_TB',
+    '360ou': '360_TB',
+    '360_ou': '360_TB'
 };
 
 export function normalizeProjection(value) {
@@ -80,6 +89,20 @@ function remapToHalf(geometry, offset) {
     uv.needsUpdate = true;
 }
 
+// The same for a top-and-bottom frame: squeeze the vertical texture coordinate
+// into one half. three.js runs it from 1 at the north pole to 0 at the south
+// pole and the video texture is flipped, so v = 1 is the top row of the frame
+// and the top half (the left eye) is v = 0.5..1. Every v is already inside
+// 0..1, so nothing needs clamping. (Linear filtering blends half a texel across
+// the v = 0.5 seam, at the poles, where it is one pixel wide.)
+function remapToHalfHeight(geometry, offset) {
+    const uv = geometry.attributes.uv;
+    for (let i = 0; i < uv.count; i++) {
+        uv.setY(i, uv.getY(i) * 0.5 + offset);
+    }
+    uv.needsUpdate = true;
+}
+
 // The transform the 360 path has always used: mirror X so the image is not
 // reversed when seen from inside, then turn a quarter so the image centre
 // faces -Z. A hemisphere spanning phi = 90..270 degrees lands centred on -Z
@@ -101,6 +124,20 @@ export function buildMovieScreens(THREE, projection, texture) {
 
     if (p === '180') {
         return [placeScreen(new THREE.Mesh(sphereGeometry(THREE, true), material))];
+    }
+
+    if (p === '360_TB') {
+        const leftGeometry = sphereGeometry(THREE, false);
+        remapToHalfHeight(leftGeometry, 0.5);
+        const left = placeScreen(new THREE.Mesh(leftGeometry, material));
+        left.layers.set(1);
+
+        const rightGeometry = sphereGeometry(THREE, false);
+        remapToHalfHeight(rightGeometry, 0);
+        const right = placeScreen(new THREE.Mesh(rightGeometry, material));
+        right.layers.set(2);
+
+        return [left, right];
     }
 
     // '180_LR'

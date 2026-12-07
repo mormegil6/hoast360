@@ -1071,8 +1071,9 @@ export class HOAST360 {
     }
 
     // newOptions.projection picks the movie screen: '360' (the default), '180'
-    // for 180 degrees in mono or '180_LR' for VR180 side-by-side stereo. Unknown values
-    // fall back to '360'; see dependencies/videojs-xr/projection.js.
+    // for 180 degrees in mono, '180_LR' for VR180 side-by-side stereo or '360_TB'
+    // for stereo 360, left eye on top. Unknown values fall back to '360'; see
+    // dependencies/videojs-xr/projection.js.
     async initialize(newMediaUrl, newIrUrl, newOrder, newOptions) {
         // Not re-entrant on a live instance: the xr plugin keeps its scene when
         // the same <video> loads a new source (see init() in

@@ -14,10 +14,11 @@
 //    across each quad while the equirect->sphere map is not), worst at the poles.
 //    Applies to ALL content, not just test cards. See sphereGeometry() in
 //    projection.js.
-//  - a `projection` option ('360' default, '180', '180_LR') selects the movie
-//    screen: the full sphere, a 180-degree hemisphere, or VR180 side-by-side stereo
-//    with one hemisphere per eye. Built in projection.js; the 180 variants also
-//    turn on the controls' half-view azimuth limit for a dragged window view.
+//  - a `projection` option ('360' default, '180', '180_LR', '360_TB') selects the
+//    movie screen: the full sphere, a 180-degree hemisphere, VR180 side-by-side
+//    stereo with one hemisphere per eye, or stereo 360 top and bottom with one
+//    full sphere per eye. Built in projection.js; the 180 variants also turn on
+//    the controls' half-view azimuth limit for a dragged window view.
 //  - init() keeps the scene when loadedmetadata fires again on the same video
 //    element (a MediaSource re-attach); see the comment there.
 
@@ -187,7 +188,7 @@ class Xr extends Plugin {
         }
     }
 
-    // Select the movie screen ('360', '180', '180_LR'; see projection.js). Takes
+    // Select the movie screen ('360', '180', '180_LR', '360_TB'; see projection.js). Takes
     // effect when the scene is built: on the first loadedmetadata after the
     // plugin is created or reset(). Call it before the source is set.
     setProjection(projection) {
@@ -336,7 +337,8 @@ class Xr extends Plugin {
         this.videoTexture.format = THREE.RGBFormat;
 
         // One mesh for the 360 sphere and the 180 mono screen, two (one per eye, on
-        // layers 1 and 2) for VR180 side by side. See projection.js.
+        // layers 1 and 2) for VR180 side by side and stereo 360 top and bottom.
+        // See projection.js.
         this.projection_ = normalizeProjection(this.options.projection);
         this.movieScreens = buildMovieScreens(THREE, this.projection_, this.videoTexture);
         this.movieScreen = this.movieScreens[0];
