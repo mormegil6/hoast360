@@ -70,7 +70,13 @@ const STALL_FADE_S = 0.050;  // slower fade when the element stalls
 const PUMP_MS = 500;         // scheduler tick; also woken by events
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 const JOIN_TOL_S = 0.030;    // chunk considered contiguous within this
-const PRED_WAIT_MS = 3000;   // longest a chunk waits for an in-flight predecessor
+// A chunk whose predecessor is still on its way waits for it, so it can be
+// decoded warm, until it is this close to playing; then it is decoded cold, so
+// it is ready if the predecessor never comes. The margin is this plus two
+// decodes as this device has recently timed them (queueing included): one
+// ahead of it in the queue and its own, with a pump interval to spare.
+const COLD_DEADLINE_S = 0.5;
+const FREEZE_S = 0.9;        // element clock unchanged this long while running: a stall
 // Opus needs this much decoded audio after a cold start before its output is
 // trustworthy (RFC 7845 section 4.6: at least 3840 samples at 48 kHz)
 const OPUS_PREROLL_S = 0.080;
@@ -99,7 +105,7 @@ const MPD_REFRESH_MIN_MS = 5000;
 const MIN_START_AHEAD_S = 3.5;    // contiguous decoded audio needed before a run starts
 const WATCHDOG_S = 15;       // no audio fragments for this long: degrade
 const STRIKE_WINDOW_S = 60;  // decode-failure strikes counted in this window
-const STRIKE_LIMIT = 3;
+const STRIKE_LIMIT = 3;      // segments failing in a row, none decoding between
 const UNDERRUN_FLOOR_S = 0.1;  // fade out when scheduled audio runs this low
 // The junction waits for a chunk that is still being fetched or decoded only
 // while more than this much audio is still scheduled ahead of it; below that it
@@ -151,13 +157,16 @@ export default class SegmentAudioFeed {
 
         this.driftSamples = [];
         this.lastSampleElT = -1;
-        this.freezeCount = 0;
         this.outputLatency = 0;
         this.pumpCount = 0;
         this.lastFragAt = performance.now();
         this.sawAudioFrag = false;
         this.strikes = [];
-        this.retried = new Set();
+        this.retried = new Set();     // chunk keys whose decode failed once
+        this.failed = new Set();      // chunk keys that failed twice: a hole, never decoded again
+        this._noPrev = new Set();     // chunk keys whose decode with their predecessor failed
+        this._decodeCostS = 0.3;      // recent decode duration (moving average)
+        this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
             xfades: 0, fadedJoins: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
@@ -402,6 +411,8 @@ export default class SegmentAudioFeed {
                 // A seek can land anywhere, including on content whose decoded
                 // chunks were pruned and whose fetch keys are still held.
                 self._forgetFetched();
+                // the jump is this seek's, not one to detect later (_pump)
+                self._lastPumpT = undefined;
                 self._flush(RAMP_S);
                 self.state = self.state === 'paused' ? 'paused' : 'stalled';
             });
@@ -454,6 +465,7 @@ export default class SegmentAudioFeed {
         // post-stall rule (never bridge stall residue with steps) holds
         this._flush(0);
         this.state = 'running';
+        this.lastElTChangedAt = performance.now();   // a fresh start is not a freeze
         this.driftSamples = [];
         this._pump();
     }
@@ -955,8 +967,8 @@ export default class SegmentAudioFeed {
             const entry = this.ring[i];
             if (entry.t + entry.dur < lo || entry.t > hi) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.decoded.has(key) || this.inflight.has(key)) continue;
-            const prev = this._contiguousPrev(i);
+            if (this.decoded.has(key) || this.inflight.has(key) || this.failed.has(key)) continue;
+            const prev = this._noPrev.has(key) ? null : this._contiguousPrev(i);
             // NEVER DECODE COLD WHAT COULD BE DECODED WARM. The self-fetcher
             // asks for several segments at once and they land in any order;
             // a segment decoded before its predecessor arrived used to start
@@ -969,14 +981,20 @@ export default class SegmentAudioFeed {
             // every VOD start (2026-12-09), always at a segment boundary, and
             // reproduced in node with this backend: cold 1.524, warm 0.113,
             // ffmpeg 0.113. When the predecessor is still in flight, wait for
-            // it; its arrival pumps again. Bounded, because a predecessor that
-            // keeps failing is re-requested by every sweep and would otherwise
-            // hold its successor back for good: past PRED_WAIT_MS the chunk is
-            // decoded cold after all, and _storeDecoded fades its start.
+            // it; its arrival pumps again. The wait ends when the chunk comes
+            // close enough to playing that it must be decoded now to be ready
+            // (_coldDeadlineS), so a predecessor that never arrives costs only
+            // its own span, and _storeDecoded fades the cold start. It used to
+            // end after a fixed 3 s instead, whatever the play time: a segment
+            // 2 s late then made its successor decode cold although both were
+            // in hand seconds before either played, and the cold one sat
+            // 6.5 ms early (tests/player-audio, late-in-time).
             if (!prev && this._predecessorPending(entry)) {
-                const since = this._deferredSince.get(key);
-                if (since === undefined) { this._deferredSince.set(key, performance.now()); continue; }
-                if (performance.now() - since < PRED_WAIT_MS) continue;
+                const ended = this._deferredSince.get(key) === -Infinity;
+                if (!ended && entry.t - playhead > this._coldDeadlineS()) {
+                    if (!this._deferredSince.has(key)) this._deferredSince.set(key, performance.now());
+                    continue;
+                }
             }
             this._deferredSince.delete(key);
             this._decodeChunk(entry, prev);
@@ -986,15 +1004,23 @@ export default class SegmentAudioFeed {
 
     // previous contiguous segment in the same epoch, the one that warms the
     // Opus decoder so this segment's first samples come from a converged
-    // state (pair-decode)
+    // state (pair-decode). Not one that has failed to decode: it would fail
+    // this decode too.
     _contiguousPrev(ringIndex) {
         const entry = this.ring[ringIndex];
         for (let i = ringIndex - 1; i >= 0; i--) {
             const c = this.ring[i];
             if (c.epoch !== entry.epoch) continue;
-            return Math.abs((c.t + c.dur) - entry.t) < 0.060 ? c : null;
+            if (Math.abs((c.t + c.dur) - entry.t) >= 0.060) return null;
+            return this.failed.has(this._key(c.epoch, c.t)) ? null : c;
         }
         return null;
+    }
+
+    // How close to playing a chunk may come before it stops waiting for its
+    // predecessor and is decoded cold (see COLD_DEADLINE_S).
+    _coldDeadlineS() {
+        return COLD_DEADLINE_S + 2 * this._decodeCostS;
     }
 
     _predecessorPending(entry) {
@@ -1009,6 +1035,7 @@ export default class SegmentAudioFeed {
         const key = this._key(entry.epoch, entry.t);
         this.inflight.add(key);
         const self = this;
+        const startedAt = performance.now();
         let decoded;
         if (this.decodeBackend) {
             // same contract as decodeAudioData over the concatenated file;
@@ -1025,6 +1052,11 @@ export default class SegmentAudioFeed {
         decoded.then(function (ab) {
             self.inflight.delete(key);
             if (self.destroyed || self.degraded) return;
+            // the time a decode took, queueing behind another included,
+            // which is what the cold deadline has to allow for
+            self._decodeCostS += 0.3 * ((performance.now() - startedAt) / 1000 - self._decodeCostS);
+            // a decoder that decodes is not broken, whatever failed before
+            self.strikes = [];
             if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) return;
             self.counters.decodes++;
             self._storeDecoded(entry, prev, init, ab, key);
@@ -1037,7 +1069,18 @@ export default class SegmentAudioFeed {
             // is the whole diagnosis and was invisible here until 2026-08-25
             if (self.counters.decodeFails <= 3)
                 console.warn('SegmentAudioFeed: decode failed:', (err && (err.message || err.name)) || err);
+            // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. A pair
+            // decode fails when either half is bad, so it is tried once more
+            // alone; if that works, the predecessor was the bad one. A chunk
+            // that fails alone gets one retry and is then given up for good,
+            // and the junction steps over it as a hole. It used to be
+            // re-decoded on every pump, and the failures of it and of its
+            // successor's pair decodes added up to the three strikes that
+            // turn the whole feed off: one damaged segment silenced the rest
+            // of the session (tests/player-audio, damaged-segment).
+            if (prev) { self._noPrev.add(key); return; }
             if (!self.retried.has(key)) { self.retried.add(key); return; } // one retry on a later pump
+            self.failed.add(key);
             self._strike();
         });
     }
@@ -1147,6 +1190,9 @@ export default class SegmentAudioFeed {
         return shared === 0;
     }
 
+    // Strikes count segments that failed for good with no decode succeeding in
+    // between (a success clears them): a decoder that cannot decode anything,
+    // not a stream with a bad segment in it.
     _strike() {
         const now = performance.now();
         // strikes right after an epoch bump are restart debris, not a decoder
@@ -1224,14 +1270,20 @@ export default class SegmentAudioFeed {
 
         // freeze detector: dynamic-stream gap handling can freeze currentTime
         // with no waiting event; a frozen master must gate the drift sampler
-        // and reads as a stall
-        if (this.state === 'running') {
-            if (el.currentTime === this.lastSampleElT) {
-                if (++this.freezeCount >= 2) { this._enterStalled(); this.freezeCount = 0; return; }
-            } else this.freezeCount = 0;
+        // and reads as a stall. Measured in TIME, not in calls: the pump also
+        // runs once per arriving segment, and several segments arriving
+        // together read the same clock value. Counting two such calls as a
+        // freeze cut the sound for a third of a second after every seek and
+        // at every start (tests/player-audio, seek-away-and-back).
+        const pnow = performance.now();
+        if (this.state !== 'running' || el.currentTime !== this.lastSampleElT) this.lastElTChangedAt = pnow;
+        if (this.state === 'running' && pnow - this.lastElTChangedAt > FREEZE_S * 1000) {
+            this.lastSampleElT = el.currentTime;
+            this._enterStalled();
+            return;
         }
         if (this.state === 'stalled') {
-            if (el.currentTime !== this.lastSampleElT && el.readyState >= 3) { this._resume(); return; }
+            if (el.currentTime !== this.lastSampleElT && el.readyState >= 3) { this.lastSampleElT = el.currentTime; this._resume(); return; }
         }
         this.lastSampleElT = el.currentTime;
 
@@ -1326,9 +1378,25 @@ export default class SegmentAudioFeed {
             }
             const next = this._decodedNear(this.nextT);
             if (next) {
+                // A chunk that starts after the junction leaves the gap silent
+                // and is placed where it belongs. That is a cold decode, whose
+                // first samples (the Opus pre-skip) the decoder drops, so it
+                // begins 6.5 ms after its segment does. Butting it against the
+                // junction played it that much early, and with it every chunk
+                // chained after it (tests/player-audio, late-in-time).
+                if (next.t - this.nextT > 0.5 / this.ctx.sampleRate) {
+                    this.nextCtx += next.t - this.nextT;
+                    this.nextT = next.t;
+                    this._forceFade = true;
+                }
                 // a pending late-correction moved nextT into the chunk: play it
-                // from the matching inner offset (content skip) under a fade
-                const into = Math.max(0, this.nextT - next.t);
+                // from the matching inner offset (content skip) under a fade.
+                // Under half a sample is float rounding (a cold chunk's start
+                // plus its length), not a skip, and must not cost the
+                // crossfade: it did, as a 3 ms dip at the junction after every
+                // cold chunk (tests/player-audio, never-arrives).
+                let into = this.nextT - next.t;
+                if (into < 0.5 / this.ctx.sampleRate) into = 0;
                 if (into >= next.dur) {
                     // THE ADVANCE MUST ADVANCE. This steps over a chunk the
                     // junction has already passed, which is a real case worth
@@ -1374,14 +1442,10 @@ export default class SegmentAudioFeed {
             // became 2 s of silence although it arrived 4 s before it played
             // (measured in Chromium on the WASM feed, segment held 1.5 s).
             const slack = this.nextCtx - now;
-            if (this._fetchPendingAt(this.nextT)) {
-                // Running short: the chunks after the late one stop waiting to
-                // decode warm from it, so they are ready if it never lands
-                // (PRED_WAIT_MS alone outlasts the start cushion).
-                if (slack < 2 * HOLE_WAIT_SLACK_S)
-                    this._undecodedAfter(this.nextT + JOIN_TOL_S, this.nextT + HORIZON_S);
-                if (slack > HOLE_WAIT_SLACK_S) break;
-            }
+            // The chunks after it wait for their own predecessors until their
+            // own cold deadlines (_ensureDecoded), so they are ready if it
+            // never lands.
+            if (this._fetchPendingAt(this.nextT) && slack > HOLE_WAIT_SLACK_S) break;
             // hole handling: if a later chunk exists, jump the junction to it
             // (time-addressed silence exactly spanning the hole); never butt-
             // chain across a hole or all later audio slides off sync
@@ -1459,8 +1523,11 @@ export default class SegmentAudioFeed {
 
     // The earliest ring chunk of the current epoch starting in (fromT, toT) with
     // no decoded form yet whose decode has not already failed, or null. Ends
-    // the predecessor wait of every such chunk, so each decodes on the next
-    // pump.
+    // that chunk's predecessor wait, so it decodes on the next pump. Only
+    // that one: the chunks after it keep waiting for their own predecessors
+    // until their own deadlines. Ending every wait in the range made a chunk
+    // 4 s ahead decode cold because the one before it was late although it
+    // arrived 3 s before it played (tests/player-audio, two-late-in-time).
     _undecodedAfter(fromT, toT) {
         let first = null;
         for (let i = 0; i < this.ring.length; i++) {
@@ -1468,9 +1535,9 @@ export default class SegmentAudioFeed {
             if (entry.epoch !== this.epoch || entry.t <= fromT || entry.t >= toT) continue;
             const key = this._key(entry.epoch, entry.t);
             if (this.decoded.has(key) || this.retried.has(key)) continue;
-            if (this._deferredSince.has(key)) this._deferredSince.set(key, -Infinity);
             if (!first || entry.t < first.t) first = entry;
         }
+        if (first) this._deferredSince.set(this._key(first.epoch, first.t), -Infinity);
         return first;
     }
 
@@ -1484,6 +1551,21 @@ export default class SegmentAudioFeed {
 
     _startNode(rec, offsetS, whenCtx, rampInArg) {
         let rampIn = rampInArg;
+        // A CHUNK READY AFTER ITS TIME IS ENTERED WHERE PLAYBACK HAS GOT TO.
+        // Its start has passed (a decode that landed late, on a slow device or
+        // behind a late segment), so it begins at the content that belongs to
+        // the moment it can actually start, under a fade, and everything
+        // after it stays where it belongs. Starting it from the top at that
+        // moment instead played the whole chunk late, half a second in the
+        // measured case, and then the next junction had to cut that much out
+        // (tests/player-audio, slow-decode).
+        const late = this.ctx.currentTime + 0.005 - whenCtx;
+        if (late > 0) {
+            offsetS += late;
+            whenCtx += late;
+            rampIn = true;
+            if (offsetS >= rec.dur) return;
+        }
         const src = this.ctx.createBufferSource();
         src.buffer = rec.buffer;
         const g = this.ctx.createGain();
@@ -1497,7 +1579,8 @@ export default class SegmentAudioFeed {
         // start time to. Only for seamless chains (offsetS 0, no correction
         // fade requested, and a node actually ending at this junction).
         let xfPrev = null;
-        if (!rampIn && offsetS === 0 && preS > 0 && this.nodes.length) {
+        if (!rampIn && offsetS === 0 && preS > 0 && this.nodes.length
+            && whenCtx - preS >= this.ctx.currentTime + 0.005) {
             const cand = this.nodes[this.nodes.length - 1];
             if (Math.abs(cand.endCtx - whenCtx) < 0.001) xfPrev = cand;
         }
@@ -1791,10 +1874,14 @@ export default class SegmentAudioFeed {
         });
         const self = this;
         dead.forEach(function (k) { self.decoded.delete(k); self.retried.delete(k); });
-        // a wait for a chunk that has left the ring will never be resolved
-        if (this._deferredSince.size) {
+        // a wait for a chunk that has left the ring will never be resolved,
+        // and a failure is about the bytes the ring held: a chunk that has
+        // left the ring and is fetched again later gets a fresh try
+        if (this._deferredSince.size || this.failed.size || this._noPrev.size) {
             const live = new Set(this.ring.map(function (c) { return self._key(c.epoch, c.t); }));
-            this._deferredSince.forEach(function (_, k) { if (!live.has(k)) self._deferredSince.delete(k); });
+            [this._deferredSince, this.failed, this._noPrev].forEach(function (m) {
+                m.forEach(function (_, k) { if (!live.has(k)) m.delete(k); });
+            });
         }
     }
 }

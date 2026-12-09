@@ -287,8 +287,10 @@ export class WasmOpusBackend {
         const r = await this._dec.decodeFrames(packets);
         // NOTE: opus-decoder applies the constructor preSkip itself, dropping
         // those samples from the start of the decode - the same stream-start
-        // trim decodeAudioData performs. Verified against ffmpeg in the node
-        // harness (tests/wasm-backend) before this shipped.
+        // trim decodeAudioData performs. Checked against ffmpeg's libopus by
+        // the ambisonic-box repo's tests/player-audio, which plays the feed
+        // through this backend and compares every sample with a continuous
+        // ffmpeg decode.
         return { channelData: r.channelData, sampleRate: r.sampleRate };
     }
 
