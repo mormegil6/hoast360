@@ -61,6 +61,9 @@ const BUILD_TAG = 'rf56';  // diagnostic badge + gl.maxTextureSize. A hand-set
 // this can't just react to dash.js's own PLAYBACK_STALLED/BUFFER_EMPTY
 // events - those fire for ordinary, self-recovering rebuffering too.
 const STALL_RELOAD_MS = 60000;
+const LEAVE_FADE_S = 0.03;       // fade-out when the page starts to navigate away
+const LEAVE_RESTORE_MS = 5000;   // sound back if the page is still here after this
+const LEAVE_RESTORE_SHORT_MS = 1500;   // the same after beforeunload alone
 const STALL_CHECK_INTERVAL_MS = 15000;
 
 // Released Chromium's MSE ignores the edit list on the live video track, so it
@@ -502,7 +505,56 @@ export class HOAST360 {
         // See docs/IOS-SAFARI.md.
         let skipClose = false;
         try { skipClose = /[?&]noclose=1/.test(window.location.search); } catch (e) { /* no location */ }
+        // FADE OUT BEFORE THE PAGE GOES. Following a link (the clip tabs, live
+        // to VOD) let the audio run until the browser swapped the page in, then
+        // cut it wherever the waveform stood. Recorded from macOS Safari through
+        // BlackHole on 2026-12-09: the old page's sound stopped 50 to 90 ms
+        // after the click, mid-burst. On iOS it is worse: the demo recording
+        // has a 70 ms buzz with a DC offset at the live-to-VOD switch, the
+        // last output buffer repeating while the page freezes. A short fade as
+        // soon as the navigation starts makes that buffer silence. pagehide
+        // alone is too late (nothing renders after it), so the fade starts at
+        // the first signal the browser gives: the Navigation API where there is
+        // one, beforeunload, and a plain click on a link, which is the only one
+        // iOS 18 gives. A navigation that never happens (cancelled, a download,
+        // a mail link) gets the sound back once the page is visible and the
+        // navigation has had its time; a back/forward restore gets it back on
+        // pageshow. pagehide fades only a page that is really going: a
+        // persisted pagehide also comes with switching tabs on iOS (see the
+        // close below), where the sound is meant to go on.
+        const leaving = function () { scope._fadeForLeave(true, LEAVE_RESTORE_MS); };
+        if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+            window.navigation.addEventListener('navigate', function (e) {
+                // pushState, replaceState and hash links fire this too
+                if ((e.destination && e.destination.sameDocument) || e.hashChange) return;
+                // null for a navigation, a file name (possibly '') for a download
+                if (e.downloadRequest !== null && e.downloadRequest !== undefined) return;
+                let url = null;
+                try { url = new URL(e.destination.url); } catch (e2) { /* no destination */ }
+                if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return;
+                leaving();
+            });
+        }
+        // Says nothing about where the page is going (a mail link fires it in
+        // some browsers), so its fade gives way sooner. iOS does not fire it.
+        window.addEventListener('beforeunload', function () { scope._fadeForLeave(true, LEAVE_RESTORE_SHORT_MS); });
+        window.addEventListener('click', function (e) {
+            if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+            if (!a || a.hasAttribute('download')) return;
+            const target = (a.getAttribute('target') || '').toLowerCase();
+            if (target && target !== '_self' && target !== '_top' && target !== '_parent') return;
+            let url;
+            try { url = new URL(a.href, window.location.href); } catch (e2) { return; }
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+            // a link to a place on this same page is not a navigation
+            if (url.href.split('#')[0] === window.location.href.split('#')[0] && url.hash) return;
+            leaving();
+        });
+        window.addEventListener('pageshow', function () { scope._fadeForLeave(false); });
+
         window.addEventListener('pagehide', function (e) {
+            if (!e.persisted) scope._fadeForLeave(true, 0);
             if (skipClose) return;
             // e.persisted true means WebKit is bfcache-ing this page for a
             // likely back/forward restore, not destroying it - the whole JS
@@ -1964,9 +2016,43 @@ export class HOAST360 {
         }
         
         this.decoder.out.connect(this.masterGain);
-        this.masterGain.connect(this.context.destination);
+        // Its own node, so the fade on leaving the page (see _fadeForLeave)
+        // never fights the volume and mute ramps on masterGain.
+        this._leaveGain = this.context.createGain();
+        this.masterGain.connect(this._leaveGain);
+        this._leaveGain.connect(this.context.destination);
 
         this.audioSetupComplete = true;
+    }
+
+    // Fades the whole output out (true) or back in (false) on the leave gain.
+    // After a fade out, the sound comes back by itself restoreMs later, but
+    // only on a visible page: a hidden one gets it back when it is shown again.
+    // See FADE OUT BEFORE THE PAGE GOES in the constructor.
+    _fadeForLeave(out, restoreMs) {
+        const g = this._leaveGain;
+        if (!g || !this.context || this.context.state === 'closed') return;
+        clearTimeout(this._leaveRestore);
+        if (this._leaveOnVisible) {
+            document.removeEventListener('visibilitychange', this._leaveOnVisible);
+            this._leaveOnVisible = null;
+        }
+        const t = this.context.currentTime;
+        try {
+            g.gain.cancelScheduledValues(t);
+            g.gain.setValueAtTime(g.gain.value, t);
+            g.gain.linearRampToValueAtTime(out ? 0 : 1, t + LEAVE_FADE_S);
+        } catch (e) { g.gain.value = out ? 0 : 1; }
+        if (out && restoreMs > 0) {
+            const scope = this;
+            this._leaveRestore = setTimeout(function () {
+                if (document.visibilityState === 'visible') { scope._fadeForLeave(false); return; }
+                scope._leaveOnVisible = function () {
+                    if (document.visibilityState === 'visible') scope._fadeForLeave(false);
+                };
+                document.addEventListener('visibilitychange', scope._leaveOnVisible);
+            }, restoreMs);
+        }
     }
 
     _setupVideo() {
