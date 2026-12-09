@@ -70,6 +70,10 @@ const STALL_FADE_S = 0.050;  // slower fade when the element stalls
 const PUMP_MS = 500;         // scheduler tick; also woken by events
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 const JOIN_TOL_S = 0.030;    // chunk considered contiguous within this
+const PRED_WAIT_MS = 3000;   // longest a chunk waits for an in-flight predecessor
+// Opus needs this much decoded audio after a cold start before its output is
+// trustworthy (RFC 7845 section 4.6: at least 3840 samples at 48 kHz)
+const OPUS_PREROLL_S = 0.080;
 // crossfade span at junctions, in samples: pair-decode makes the overlapped
 // content of consecutive decodes identical, so a linear fade pair sums to 1.0
 // exactly and the join is immune to engine start()-time quantization (real
@@ -92,11 +96,16 @@ const MPD_REFRESH_MIN_MS = 5000;
 // artifact than the wait it buys back. Do not lower this without re-running
 // seam-check several times: a single clean run means nothing here, all three
 // lower values passed once before failing.
-const MIN_START_AHEAD_S = 3.5;    // chunk considered contiguous within this
+const MIN_START_AHEAD_S = 3.5;    // contiguous decoded audio needed before a run starts
 const WATCHDOG_S = 15;       // no audio fragments for this long: degrade
 const STRIKE_WINDOW_S = 60;  // decode-failure strikes counted in this window
 const STRIKE_LIMIT = 3;
 const UNDERRUN_FLOOR_S = 0.1;  // fade out when scheduled audio runs this low
+// The junction waits for a chunk that is still being fetched or decoded only
+// while more than this much audio is still scheduled ahead of it; below that it
+// gives the chunk up as a hole. One pump interval plus a margin, so the jump is
+// never decided later than the underrun floor.
+const HOLE_WAIT_SLACK_S = UNDERRUN_FLOOR_S + PUMP_MS / 1000 + 0.25;
 const REJOIN_DEPTH_S = 2;      // and rejoin only with this much decoded again
 
 export default class SegmentAudioFeed {
@@ -178,6 +187,8 @@ export default class SegmentAudioFeed {
         this.renderReady = opts.renderReady !== false;
         this._sf = null;              // { aInitUrl, aMedia(n)->url, vNumberRe, dN }
         this._sfFetched = new Set();  // audio numbers fetched this epoch
+        this._sfPending = new Set();  // { epoch, t, dur } of fetches still in flight
+        this._deferredSince = new Map();  // chunk key -> when it first waited for its predecessor
 
         this.mp = null;
         this._onFrag = this._onFrag.bind(this);
@@ -372,7 +383,8 @@ export default class SegmentAudioFeed {
         this._flush(0);
         try { this.feedBus.disconnect(); } catch (e) { /* already detached */ }
         this.ring = []; this.decoded.clear(); this.inits.clear(); this.inflight.clear();
-        this._sfFetched.clear(); if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
+        this._sfFetched.clear(); this._sfPending.clear(); this._deferredSince.clear();
+        if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
     }
 
     // ---- element coupling (read-only master clock) -------------------------
@@ -608,6 +620,7 @@ export default class SegmentAudioFeed {
                 // problem; it was never assigned, so that window never applied
                 self._lastEpochBumpAt = performance.now();
                 self._sfFetched.clear();
+                self._deferredSince.clear();
             }
             self._sf = next;
             self._sfFetchInit();
@@ -751,6 +764,10 @@ export default class SegmentAudioFeed {
     _forgetFetched() {
         const before = this._sfFetched.size;
         this._sfFetched.clear();
+        // a wait started before the discontinuity must not count after it:
+        // the same keys come back on a loop or a seek back, and an old start
+        // time would let the chunk skip its wait and decode cold at once
+        this._deferredSince.clear();
         this._preRolledFor = null;   // the next run-out pre-rolls again
         if (before) console.log('SegmentAudioFeed: cleared ' + before
             + ' fetch keys after a discontinuity');
@@ -766,10 +783,15 @@ export default class SegmentAudioFeed {
             this._sfFetched = new Set(keep);
         }
         const self = this;
+        // in flight until it lands or fails: a successor that arrives first
+        // waits for it rather than decoding cold (see _ensureDecoded)
+        const pending = { epoch: epochAtStart, t: t, dur: dur };
+        this._sfPending.add(pending);
         fetch(this._sf.aMedia(n), { cache: 'no-store' }).then(function (resp) {
             if (!resp.ok) throw new Error('HTTP ' + resp.status);
             return resp.arrayBuffer();
         }).then(function (ab) {
+            self._sfPending.delete(pending);
             if (self.destroyed) return;
             // a rebase landed while this was in flight: these bytes belong to
             // the old timeline and must not enter the new epoch's ring
@@ -778,6 +800,7 @@ export default class SegmentAudioFeed {
                                       representationId: '0', startTime: t, duration: dur },
                            response: ab });
         }).catch(function (err) {
+            self._sfPending.delete(pending);
             const el = self.getElement();
             const behind = el && t + (dur || 0) < el.currentTime;
             const is404 = /HTTP 404/.test(String(err && err.message || err));
@@ -933,24 +956,57 @@ export default class SegmentAudioFeed {
             if (entry.t + entry.dur < lo || entry.t > hi) continue;
             const key = this._key(entry.epoch, entry.t);
             if (this.decoded.has(key) || this.inflight.has(key)) continue;
-            this._decodeChunk(entry, i);
+            const prev = this._contiguousPrev(i);
+            // NEVER DECODE COLD WHAT COULD BE DECODED WARM. The self-fetcher
+            // asks for several segments at once and they land in any order;
+            // a segment decoded before its predecessor arrived used to start
+            // from a fresh Opus decoder in the middle of the stream, and is
+            // never decoded again. A fresh decoder predicts each band's energy
+            // from its initial state instead of from the frames before, so
+            // after silence the first frames come out far too loud: W peaked
+            // at 1.52 where the stream has 0.11, about 60 ms of low-frequency
+            // thud. Heard on an iPhone Xs once in the first seconds of nearly
+            // every VOD start (2026-12-09), always at a segment boundary, and
+            // reproduced in node with this backend: cold 1.524, warm 0.113,
+            // ffmpeg 0.113. When the predecessor is still in flight, wait for
+            // it; its arrival pumps again. Bounded, because a predecessor that
+            // keeps failing is re-requested by every sweep and would otherwise
+            // hold its successor back for good: past PRED_WAIT_MS the chunk is
+            // decoded cold after all, and _storeDecoded fades its start.
+            if (!prev && this._predecessorPending(entry)) {
+                const since = this._deferredSince.get(key);
+                if (since === undefined) { this._deferredSince.set(key, performance.now()); continue; }
+                if (performance.now() - since < PRED_WAIT_MS) continue;
+            }
+            this._deferredSince.delete(key);
+            this._decodeChunk(entry, prev);
             if (this.inflight.size >= 2) return;
         }
     }
 
-    _decodeChunk(entry, ringIndex) {
-        const init = this._initFor(entry.epoch);
-        if (!init) return;
-        const key = this._key(entry.epoch, entry.t);
-        // previous contiguous segment in the same epoch warms the Opus decoder
-        // so segment k's first samples come from a converged state (pair-decode)
-        let prev = null;
+    // previous contiguous segment in the same epoch, the one that warms the
+    // Opus decoder so this segment's first samples come from a converged
+    // state (pair-decode)
+    _contiguousPrev(ringIndex) {
+        const entry = this.ring[ringIndex];
         for (let i = ringIndex - 1; i >= 0; i--) {
             const c = this.ring[i];
             if (c.epoch !== entry.epoch) continue;
-            if (Math.abs((c.t + c.dur) - entry.t) < 0.060) prev = c;
-            break;
+            return Math.abs((c.t + c.dur) - entry.t) < 0.060 ? c : null;
         }
+        return null;
+    }
+
+    _predecessorPending(entry) {
+        for (const p of this._sfPending)
+            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < 0.060) return true;
+        return false;
+    }
+
+    _decodeChunk(entry, prev) {
+        const init = this._initFor(entry.epoch);
+        if (!init) return;
+        const key = this._key(entry.epoch, entry.t);
         this.inflight.add(key);
         const self = this;
         let decoded;
@@ -1049,8 +1105,15 @@ export default class SegmentAudioFeed {
         }
         const out = this.ctx.createBuffer(ab.numberOfChannels, span, sr);
         const tmp = new Float32Array(span);
+        // A cold decode in the middle of the stream (a live join, a seek, or a
+        // predecessor that never arrived) starts from an unconverged decoder,
+        // whose first frames can be far too loud (see _ensureDecoded). Fade
+        // across the pre-roll Opus asks for. The stream's real start is exempt:
+        // there the encoder started cold too, so the decode is exact.
+        const fadeSmp = (!prev && entry.t >= JOIN_TOL_S) ? Math.min(span, Math.round(OPUS_PREROLL_S * sr)) : 0;
         for (let c = 0; c < ab.numberOfChannels; c++) {
             ab.copyFromChannel(tmp, c, offset);
+            for (let k = 0; k < fadeSmp; k++) tmp[k] *= 0.5 - 0.5 * Math.cos(Math.PI * k / fadeSmp);
             out.copyToChannel(tmp, c, 0);
         }
         this.decoded.set(key, { t: tEff, dur: (span - preSmp) / sr, preS: preSmp / sr, buffer: out, lastUse: performance.now() });
@@ -1303,10 +1366,38 @@ export default class SegmentAudioFeed {
             // failed once is not waited for, so a bad chunk cannot hold the
             // chain for ever.
             if (this._decodePendingAt(this.nextT)) break;
+            // NOR IS A CHUNK THAT IS STILL BEING FETCHED, while there is time to
+            // wait for it. The junction runs up to HORIZON_S ahead of the
+            // playhead, so it reaches a chunk long before the chunk is due, and
+            // a fetch that merely finished after its successors used to be
+            // given up as a hole: one slow segment at the start of a VOD clip
+            // became 2 s of silence although it arrived 4 s before it played
+            // (measured in Chromium on the WASM feed, segment held 1.5 s).
+            const slack = this.nextCtx - now;
+            if (this._fetchPendingAt(this.nextT)) {
+                // Running short: the chunks after the late one stop waiting to
+                // decode warm from it, so they are ready if it never lands
+                // (PRED_WAIT_MS alone outlasts the start cushion).
+                if (slack < 2 * HOLE_WAIT_SLACK_S)
+                    this._undecodedAfter(this.nextT + JOIN_TOL_S, this.nextT + HORIZON_S);
+                if (slack > HOLE_WAIT_SLACK_S) break;
+            }
             // hole handling: if a later chunk exists, jump the junction to it
             // (time-addressed silence exactly spanning the hole); never butt-
             // chain across a hole or all later audio slides off sync
-            const later = this._decodedAfter(this.nextT + JOIN_TOL_S, this.nextT + HORIZON_S);
+            let later = this._decodedAfter(this.nextT + JOIN_TOL_S, this.nextT + HORIZON_S);
+            // Never jump over a chunk that is in the ring but not decoded yet:
+            // the jump would leave it behind the junction and it would never
+            // play. Its wait for a warm predecessor ends here, so it decodes
+            // now (cold, with the fade-in). With time to spare the junction
+            // waits for it; without, it jumps onto it, and _decodePendingAt
+            // holds it there until the decode lands.
+            const pending = this._undecodedAfter(this.nextT + JOIN_TOL_S,
+                later ? later.t : this.nextT + HORIZON_S);
+            if (pending) {
+                if (slack > HOLE_WAIT_SLACK_S) break;
+                later = pending;
+            }
             if (later) {
                 this.counters.holes++;
                 const gap = later.t - this.nextT;
@@ -1357,6 +1448,30 @@ export default class SegmentAudioFeed {
             return true;
         }
         return false;
+    }
+
+    // True when a fetch of the current epoch that starts at mediaT is in flight.
+    _fetchPendingAt(mediaT) {
+        for (const p of this._sfPending)
+            if (p.epoch === this.epoch && Math.abs(p.t - mediaT) <= JOIN_TOL_S) return true;
+        return false;
+    }
+
+    // The earliest ring chunk of the current epoch starting in (fromT, toT) with
+    // no decoded form yet whose decode has not already failed, or null. Ends
+    // the predecessor wait of every such chunk, so each decodes on the next
+    // pump.
+    _undecodedAfter(fromT, toT) {
+        let first = null;
+        for (let i = 0; i < this.ring.length; i++) {
+            const entry = this.ring[i];
+            if (entry.epoch !== this.epoch || entry.t <= fromT || entry.t >= toT) continue;
+            const key = this._key(entry.epoch, entry.t);
+            if (this.decoded.has(key) || this.retried.has(key)) continue;
+            if (this._deferredSince.has(key)) this._deferredSince.set(key, -Infinity);
+            if (!first || entry.t < first.t) first = entry;
+        }
+        return first;
     }
 
     _decodedAfter(fromT, toT) {
@@ -1676,5 +1791,10 @@ export default class SegmentAudioFeed {
         });
         const self = this;
         dead.forEach(function (k) { self.decoded.delete(k); self.retried.delete(k); });
+        // a wait for a chunk that has left the ring will never be resolved
+        if (this._deferredSince.size) {
+            const live = new Set(this.ring.map(function (c) { return self._key(c.epoch, c.t); }));
+            this._deferredSince.forEach(function (_, k) { if (!live.has(k)) self._deferredSince.delete(k); });
+        }
     }
 }
