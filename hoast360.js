@@ -538,18 +538,23 @@ export class HOAST360 {
         // Says nothing about where the page is going (a mail link fires it in
         // some browsers), so its fade gives way sooner. iOS does not fire it.
         window.addEventListener('beforeunload', function () { scope._fadeForLeave(true, LEAVE_RESTORE_SHORT_MS); });
-        window.addEventListener('click', function (e) {
-            if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        // A link click, only where there is no Navigation API to say so
+        // exactly (iOS 18). Judged once the click has been dispatched to every
+        // listener, so a handler that cancels it (one added after this one, at
+        // window, included) has had its say.
+        if (!window.navigation) window.addEventListener('click', function (e) {
+            if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
             const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
             if (!a || a.hasAttribute('download')) return;
             const target = (a.getAttribute('target') || '').toLowerCase();
             if (target && target !== '_self' && target !== '_top' && target !== '_parent') return;
+            // a link to a place on this same page is not a navigation
+            if ((a.getAttribute('href') || '').charAt(0) === '#') return;
             let url;
             try { url = new URL(a.href, window.location.href); } catch (e2) { return; }
             if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-            // a link to a place on this same page is not a navigation
             if (url.href.split('#')[0] === window.location.href.split('#')[0] && url.hash) return;
-            leaving();
+            setTimeout(function () { if (!e.defaultPrevented) leaving(); }, 0);
         });
         window.addEventListener('pageshow', function () { scope._fadeForLeave(false); });
 
@@ -1609,9 +1614,13 @@ export class HOAST360 {
                     // UI insisting the volume was full. Keeping the value here
                     // makes the bar, the getter and the gain the same number, so
                     // a slider move is visible and reversible.
+                    // Installed once and undone in teardown and on a degrade,
+                    // as muted() is: wrapped again on every set-up, each wrap
+                    // called the one before it.
                     const scopeV = this;
                     if (typeof scopeV._uiVolume !== 'number') scopeV._uiVolume = 1;
-                    const origVolume = this.videoPlayer.volume.bind(this.videoPlayer);
+                    if (!this._origVolume) this._origVolume = this.videoPlayer.volume.bind(this.videoPlayer);
+                    const origVolume = this._origVolume;
                     this.videoPlayer.volume = function (value) {
                         if (value === undefined) return scopeV._uiVolume;
                         let v = Number(value);
@@ -1807,6 +1816,11 @@ export class HOAST360 {
         if (this._mediaSessionSync) { clearInterval(this._mediaSessionSync); this._mediaSessionSync = null; }
         this._pipInstalled = false;
         if (this._origMuted) { this.videoPlayer.muted = this._origMuted; this._origMuted = null; }
+        if (this._origVolume) { this.videoPlayer.volume = this._origVolume; this._origVolume = null; }
+        // the leave fade's node and timers belong to this graph
+        this._clearLeaveRestore();
+        this._leaveRestoreAt = null;
+        if (this._leaveGain) { try { this._leaveGain.disconnect(); } catch (e) { /* already disconnected */ } this._leaveGain = null; }
         if (this.rotator && this.rotator.out) this.rotator.out.disconnect();
         if (this.multiplier && this.multiplier.out) this.multiplier.out.disconnect();
         if (this.decoder && this.decoder.out) this.decoder.out.disconnect();
@@ -1875,6 +1889,7 @@ export class HOAST360 {
             if (this._pinOnVolume) { this.videoPlayer.off('volumechange', this._pinOnVolume); this._pinOnVolume = null; }
             if (this._mediaSessionSync) { clearInterval(this._mediaSessionSync); this._mediaSessionSync = null; }
             if (this._origMuted) { this.videoPlayer.muted = this._origMuted; this._origMuted = null; }
+            if (this._origVolume) { this.videoPlayer.volume = this._origVolume; this._origVolume = null; }
             try {
                 let el = this.videoPlayer.tech({ IWillNotUseThisInPlugins: true }).el();
                 if (el) el.muted = !!this._uiMuted;
@@ -2029,29 +2044,47 @@ export class HOAST360 {
     // After a fade out, the sound comes back by itself restoreMs later, but
     // only on a visible page: a hidden one gets it back when it is shown again.
     // See FADE OUT BEFORE THE PAGE GOES in the constructor.
+    //
+    // The time the sound comes back only ever moves later while it is faded
+    // out. One navigation fires several of the signals, and beforeunload,
+    // which allows the least, comes after the navigate event or the link
+    // click, which allow more: replacing the deadline each time brought the
+    // sound back after 1.5 s on a navigation that was still loading.
+    // restoreMs 0 means never (pagehide: the page is going).
     _fadeForLeave(out, restoreMs) {
         const g = this._leaveGain;
         if (!g || !this.context || this.context.state === 'closed') return;
-        clearTimeout(this._leaveRestore);
-        if (this._leaveOnVisible) {
-            document.removeEventListener('visibilitychange', this._leaveOnVisible);
-            this._leaveOnVisible = null;
+        let at = null;
+        if (out) {
+            at = restoreMs > 0 ? performance.now() + restoreMs : Infinity;
+            if (this._leaveRestoreAt != null && this._leaveRestoreAt > at) at = this._leaveRestoreAt;
         }
+        this._clearLeaveRestore();
+        this._leaveRestoreAt = at;
         const t = this.context.currentTime;
         try {
             g.gain.cancelScheduledValues(t);
             g.gain.setValueAtTime(g.gain.value, t);
             g.gain.linearRampToValueAtTime(out ? 0 : 1, t + LEAVE_FADE_S);
         } catch (e) { g.gain.value = out ? 0 : 1; }
-        if (out && restoreMs > 0) {
+        if (out && at !== Infinity) {
             const scope = this;
             this._leaveRestore = setTimeout(function () {
+                scope._leaveRestore = null;
                 if (document.visibilityState === 'visible') { scope._fadeForLeave(false); return; }
                 scope._leaveOnVisible = function () {
                     if (document.visibilityState === 'visible') scope._fadeForLeave(false);
                 };
                 document.addEventListener('visibilitychange', scope._leaveOnVisible);
-            }, restoreMs);
+            }, Math.max(0, at - performance.now()));
+        }
+    }
+
+    _clearLeaveRestore() {
+        if (this._leaveRestore) { clearTimeout(this._leaveRestore); this._leaveRestore = null; }
+        if (this._leaveOnVisible) {
+            document.removeEventListener('visibilitychange', this._leaveOnVisible);
+            this._leaveOnVisible = null;
         }
     }
 
