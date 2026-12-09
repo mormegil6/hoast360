@@ -529,6 +529,7 @@ export class HOAST360 {
                 if ((e.destination && e.destination.sameDocument) || e.hashChange) return;
                 // null for a navigation, a file name (possibly '') for a download
                 if (e.downloadRequest !== null && e.downloadRequest !== undefined) return;
+                if (e.sourceElement && e.sourceElement.hasAttribute && e.sourceElement.hasAttribute('download')) return;
                 let url = null;
                 try { url = new URL(e.destination.url); } catch (e2) { /* no destination */ }
                 if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return;
@@ -548,12 +549,12 @@ export class HOAST360 {
             if (!a || a.hasAttribute('download')) return;
             const target = (a.getAttribute('target') || '').toLowerCase();
             if (target && target !== '_self' && target !== '_top' && target !== '_parent') return;
-            // a link to a place on this same page is not a navigation
-            if ((a.getAttribute('href') || '').charAt(0) === '#') return;
             let url;
             try { url = new URL(a.href, window.location.href); } catch (e2) { return; }
             if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-            if (url.href.split('#')[0] === window.location.href.split('#')[0] && url.hash) return;
+            // a link to a place on this same page is not a navigation, an
+            // empty fragment ('#', which url.hash reports as '') included
+            if (url.href.split('#')[0] === window.location.href.split('#')[0] && a.href.indexOf('#') !== -1) return;
             setTimeout(function () { if (!e.defaultPrevented) leaving(); }, 0);
         });
         window.addEventListener('pageshow', function () { scope._fadeForLeave(false); });
@@ -1785,7 +1786,11 @@ export class HOAST360 {
     }
 
     reset() {
-        if (!this.opusSupport) {
+        // Only the page that built no audio graph at all stops here. Safari
+        // fails the native Opus probe and plays on the WASM feed, whose graph,
+        // feed and timers the rest of this tears down; returning early for it
+        // left them all running after a reset.
+        if (!this.opusSupport && !this._useSegmentFeed) {
             this.videoPlayer.reset();
             return;
         }
