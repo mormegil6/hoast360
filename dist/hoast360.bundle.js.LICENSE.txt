@@ -13,13 +13,6 @@
 /*!
  * The buffer module from node.js, for the browser.
  *
- * @author   Feross Aboukhadijeh <http://feross.org>
- * @license  MIT
- */
-
-/*!
- * The buffer module from node.js, for the browser.
- *
  * @author   Feross Aboukhadijeh <https://feross.org>
  * @license  MIT
  */
@@ -424,8 +417,6 @@
 
 /*! ./ */
 
-/*! ./../../../webpack/buildin/global.js */
-
 /*! ./../../core/EventBus */
 
 /*! ./../../core/errors/Errors */
@@ -433,14 +424,6 @@
 /*! ./../../core/events/Events */
 
 /*! ./../../dash/vo/MediaInfo */
-
-/*! ./../../node-libs-browser/node_modules/buffer/index.js */
-
-/*! ./../../node-libs-browser/node_modules/timers-browserify/main.js */
-
-/*! ./../../process/browser.js */
-
-/*! ./../../webpack/buildin/global.js */
 
 /*! ./../CommonEncryption */
 
@@ -460,8 +443,6 @@
 
 /*! ./../drm/KeySystemWidevine */
 
-/*! ./../process/browser.js */
-
 /*! ./../servers/ClearKey */
 
 /*! ./../servers/DRMToday */
@@ -473,8 +454,6 @@
 /*! ./../vo/DashJSError */
 
 /*! ./../vo/Segment */
-
-/*! ./../webpack/buildin/global.js */
 
 /*! ./AbandonRequestsRule */
 
@@ -642,8 +621,6 @@
 
 /*! ./index_mediaplayerOnly */
 
-/*! ./internal/streams/BufferList */
-
 /*! ./internal/streams/async_iterator */
 
 /*! ./internal/streams/buffer_list */
@@ -659,16 +636,6 @@
 /*! ./isd */
 
 /*! ./lib */
-
-/*! ./lib/_stream_duplex.js */
-
-/*! ./lib/_stream_passthrough.js */
-
-/*! ./lib/_stream_readable.js */
-
-/*! ./lib/_stream_transform.js */
-
-/*! ./lib/_stream_writable.js */
 
 /*! ./lib/parse */
 
@@ -728,13 +695,9 @@
 
 /*! ./net/URLLoader */
 
-/*! ./node_modules/webpack/buildin/global.js */
-
 /*! ./normalize.json */
 
 /*! ./objectiron */
-
-/*! ./readable */
 
 /*! ./regular.json */
 
@@ -838,37 +801,11 @@
 
 /*! codem-isoboxer */
 
-/*! codem-isoboxer v0.3.6 https://github.com/madebyhiro/codem-isoboxer/blob/master/LICENSE.txt */
-
 /*! codem-isoboxer v0.3.9 https://github.com/madebyhiro/codem-isoboxer/blob/master/LICENSE.txt */
-
-/*! core-util-is */
 
 /*! es6-promise/auto */
 
 /*! events */
-
-/*! exports provided: HTTPRequest, HTTPRequestTrace */
-
-/*! exports provided: ManifestUpdate, ManifestUpdateStreamInfo, ManifestUpdateRepresentationInfo */
-
-/*! exports provided: PlayList, PlayListTrace */
-
-/*! exports provided: THUMBNAILS_SCHEME_ID_URIS, default */
-
-/*! exports provided: checkParameterType, checkInteger, checkRange, checkIsVideoOrAudioType */
-
-/*! exports provided: default */
-
-/*! exports provided: default, MediaPlayer, FactoryMaker, Debug */
-
-/*! exports provided: default, MediaPlayer, Protection, MetricsReporting, MediaPlayerFactory, Debug, supportsMediaSource */
-
-/*! exports provided: getVersionString */
-
-/*! exports provided: supportsMediaSource, default */
-
-/*! exports provided: unescapeDollarsInTemplate, replaceIDForTemplate, replaceTokenForTemplate, getIndexBasedSegment, getTimeBasedSegment */
 
 /*! fast-deep-equal */
 
@@ -888,15 +825,7 @@
 
 /*! is-decimal */
 
-/*! isarray */
-
-/*! no static exports found */
-
 /*! path-browserify */
-
-/*! process-nextick-args */
-
-/*! readable-stream/duplex.js */
 
 /*! readable-stream/lib/_stream_duplex.js */
 
@@ -912,21 +841,11 @@
 
 /*! readable-stream/lib/internal/streams/pipeline.js */
 
-/*! readable-stream/passthrough.js */
-
-/*! readable-stream/readable.js */
-
-/*! readable-stream/transform.js */
-
-/*! readable-stream/writable.js */
-
 /*! regenerator-runtime -- Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE */
 
 /*! safe-buffer */
 
 /*! sax */
-
-/*! setimmediate */
 
 /*! stream */
 
@@ -1029,10 +948,6 @@
   \**********************************/
 
 /*!***********************************!*\
-  !*** (webpack)/buildin/global.js ***!
-  \***********************************/
-
-/*!***********************************!*\
   !*** ./src/core/errors/Errors.js ***!
   \***********************************/
 
@@ -1105,14 +1020,6 @@
   \***************************************/
 
 /*!***************************************!*\
-  !*** ./node_modules/ieee754/index.js ***!
-  \***************************************/
-
-/*!***************************************!*\
-  !*** ./node_modules/isarray/index.js ***!
-  \***************************************/
-
-/*!***************************************!*\
   !*** ./src/core/errors/ErrorsBase.js ***!
   \***************************************/
 
@@ -1179,14 +1086,6 @@
 /*!****************************************!*\
   !*** ./src/streaming/utils/IsoFile.js ***!
   \****************************************/
-
-/*!*****************************************!*\
-  !*** ./node_modules/base64-js/index.js ***!
-  \*****************************************/
-
-/*!*****************************************!*\
-  !*** ./node_modules/process/browser.js ***!
-  \*****************************************/
 
 /*!*****************************************!*\
   !*** ./src/dash/parser/maps/MapNode.js ***!
@@ -1445,10 +1344,6 @@
   \**********************************************/
 
 /*!***********************************************!*\
-  !*** ./node_modules/core-util-is/lib/util.js ***!
-  \***********************************************/
-
-/*!***********************************************!*\
   !*** ./node_modules/fast-deep-equal/index.js ***!
   \***********************************************/
 
@@ -1637,18 +1532,6 @@
   \**************************************************/
 
 /*!***************************************************!*\
-  !*** ./node_modules/inherits/inherits_browser.js ***!
-  \***************************************************/
-
-/*!***************************************************!*\
-  !*** ./node_modules/readable-stream/transform.js ***!
-  \***************************************************/
-
-/*!***************************************************!*\
-  !*** ./node_modules/setimmediate/setImmediate.js ***!
-  \***************************************************/
-
-/*!***************************************************!*\
   !*** ./src/dash/parser/matchers/StringMatcher.js ***!
   \***************************************************/
 
@@ -1678,10 +1561,6 @@
 
 /*!****************************************************!*\
   !*** ./node_modules/bcp-47-normalize/lib/index.js ***!
-  \****************************************************/
-
-/*!****************************************************!*\
-  !*** ./node_modules/process-nextick-args/index.js ***!
   \****************************************************/
 
 /*!****************************************************!*\
@@ -1718,10 +1597,6 @@
 
 /*!*****************************************************!*\
   !*** ./node_modules/bcp-47-normalize/lib/many.json ***!
-  \*****************************************************/
-
-/*!*****************************************************!*\
-  !*** ./node_modules/readable-stream/passthrough.js ***!
   \*****************************************************/
 
 /*!*****************************************************!*\
@@ -1841,10 +1716,6 @@
   \********************************************************/
 
 /*!********************************************************!*\
-  !*** ./node_modules/readable-stream/duplex-browser.js ***!
-  \********************************************************/
-
-/*!********************************************************!*\
   !*** ./src/streaming/constants/ProtectionConstants.js ***!
   \********************************************************/
 
@@ -1917,14 +1788,6 @@
   \*********************************************************/
 
 /*!**********************************************************!*\
-  !*** ./node_modules/readable-stream/readable-browser.js ***!
-  \**********************************************************/
-
-/*!**********************************************************!*\
-  !*** ./node_modules/readable-stream/writable-browser.js ***!
-  \**********************************************************/
-
-/*!**********************************************************!*\
   !*** ./src/dash/controllers/RepresentationController.js ***!
   \**********************************************************/
 
@@ -1969,10 +1832,6 @@
   \***********************************************************/
 
 /*!************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/_stream_duplex.js ***!
-  \************************************************************/
-
-/*!************************************************************!*\
   !*** ./src/streaming/controllers/MediaSourceController.js ***!
   \************************************************************/
 
@@ -2005,14 +1864,6 @@
   \*************************************************************/
 
 /*!**************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/_stream_readable.js ***!
-  \**************************************************************/
-
-/*!**************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/_stream_writable.js ***!
-  \**************************************************************/
-
-/*!**************************************************************!*\
   !*** ./src/dash/controllers/ServiceDescriptionController.js ***!
   \**************************************************************/
 
@@ -2027,10 +1878,6 @@
 /*!**************************************************************!*\
   !*** ./src/streaming/utils/baseUrlResolution/DVBSelector.js ***!
   \**************************************************************/
-
-/*!***************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/_stream_transform.js ***!
-  \***************************************************************/
 
 /*!***************************************************************!*\
   !*** ./src/streaming/protection/vo/KeySystemConfiguration.js ***!
@@ -2057,10 +1904,6 @@
   \****************************************************************/
 
 /*!*****************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/_stream_passthrough.js ***!
-  \*****************************************************************/
-
-/*!*****************************************************************!*\
   !*** ./src/streaming/text/NotFragmentedTextBufferController.js ***!
   \*****************************************************************/
 
@@ -2085,20 +1928,8 @@
   \********************************************************************/
 
 /*!*********************************************************************!*\
-  !*** ./node_modules/node-libs-browser/node_modules/buffer/index.js ***!
-  \*********************************************************************/
-
-/*!*********************************************************************!*\
   !*** ./src/streaming/protection/models/ProtectionModel_3Feb2014.js ***!
   \*********************************************************************/
-
-/*!**********************************************************************!*\
-  !*** ./node_modules/node-libs-browser/node_modules/events/events.js ***!
-  \**********************************************************************/
-
-/*!**********************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/internal/streams/destroy.js ***!
-  \**********************************************************************/
 
 /*!**********************************************************************!*\
   !*** ./src/streaming/metrics/metrics/handlers/BufferLevelHandler.js ***!
@@ -2121,10 +1952,6 @@
   \************************************************************************/
 
 /*!*************************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/internal/streams/BufferList.js ***!
-  \*************************************************************************/
-
-/*!*************************************************************************!*\
   !*** ./src/streaming/protection/controllers/ProtectionKeyController.js ***!
   \*************************************************************************/
 
@@ -2135,14 +1962,6 @@
 /*!**************************************************************************!*\
   !*** ./src/streaming/utils/baseUrlResolution/ContentSteeringSelector.js ***!
   \**************************************************************************/
-
-/*!*****************************************************************************!*\
-  !*** ./node_modules/readable-stream/lib/internal/streams/stream-browser.js ***!
-  \*****************************************************************************/
-
-/*!*******************************************************************************!*\
-  !*** ./node_modules/node-libs-browser/node_modules/timers-browserify/main.js ***!
-  \*******************************************************************************/
 
 /*!**********************************************************************************!*\
   !*** ./node_modules/stream-browserify/node_modules/inherits/inherits_browser.js ***!

@@ -49,7 +49,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf55';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf56';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -1428,38 +1428,61 @@ export class HOAST360 {
                 };
                 pin();
                 this._mutePin = setInterval(pin, 500);
+                // Kept so teardown can remove it: left behind, it re-muted the
+                // element the degraded fallback had just unmuted, and every
+                // reset() stacked one more.
+                this._pinOnVolume = pin;
                 this.videoPlayer.on('volumechange', pin);
 
-                // videojs mirrors el.muted, which the pin holds true forever,
-                // so the mute button would show muted and do nothing. Reroute
-                // the player's muted() to a UI-intent flag driving masterGain:
-                // the button works again, the element stays silent.
+                // videojs reads muted() from the element, and the pin owns the
+                // element's muted (held true, or false only while it carries
+                // the silent keep-alive), so the button would show the pin's
+                // state and do nothing. Reroute the player's muted() to a
+                // UI-intent flag driving masterGain: the button works again,
+                // and the element stays silent either way.
                 if (!this._origMuted) {
                     this._origMuted = this.videoPlayer.muted.bind(this.videoPlayer);
                     this._uiMuted = false;
                     this.videoPlayer.muted = function (m) {
                         if (m === undefined) return scope2._uiMuted;
-                        // THE ELEMENT'S muted IS NOT THE VIEWER'S INTENT. Under
-                        // IS_IOS, MuteToggle.updateIcon_ writes back
-                        // player.muted(tech_.el_.muted) on every volumechange
-                        // (video.es.js:15438-15439), and the keep-alive pin above
-                        // holds that element muted. Without this guard the setter
-                        // re-enters itself through the event it fires, and
-                        // _uiMuted latches to the ELEMENT rather than the button,
-                        // which pins masterGain to 0 while the control bar still
-                        // shows full volume. A write arriving while we dispatch
-                        // our own volumechange is that mirror, never a tap.
-                        if (scope2._muteSyncing) return scope2.videoPlayer;
+                        // A write from the mute toggle's icon update is the
+                        // element mirrored back (see below), never a tap.
+                        if (scope2._mirroringMute) return scope2.videoPlayer;
                         const next = !!m;
                         if (next === scope2._uiMuted) return scope2.videoPlayer;
                         scope2._uiMuted = next;
                         if (scope2.masterGain && scope2.masterGain.gain)
                             scope2._setMasterGain(next ? 0 : scope2.videoPlayer.volume());
-                        scope2._muteSyncing = true;
-                        try { scope2.videoPlayer.trigger('volumechange'); }
-                        finally { scope2._muteSyncing = false; }
+                        scope2.videoPlayer.trigger('volumechange');
                         return scope2.videoPlayer;
                     };
+                }
+                // THE ELEMENT'S muted IS NOT THE VIEWER'S INTENT. Under IS_IOS,
+                // MuteToggle.updateIcon_ writes player.muted(tech_.el_.muted)
+                // on every loadstart and volumechange (video.es.js:15438), and
+                // the pin above holds that element muted. Through the reroute
+                // that write lands in _uiMuted, so the viewer's intent latched
+                // to the ELEMENT: masterGain sat at 0 behind a muted icon.
+                // Guarding only our own volumechange dispatch was not enough,
+                // because the pin's first el.muted = true fires a native
+                // volumechange and src() fires loadstart, both after the
+                // reroute is in place. Measured on the iPhone Xs (iOS 18.7):
+                // every VOD clip loaded muted until the toggle was pressed. A
+                // live stream recovered by accident, since the pin unmutes an
+                // element carrying the keep-alive after the first tap and the
+                // same mirror then wrote false. Flag the icon update itself, so
+                // the mirror never reaches the setter, whatever event drives it.
+                const cbm = this.videoPlayer.controlBar;
+                const mt = cbm && cbm.volumePanel && cbm.volumePanel.muteToggle;
+                if (mt && typeof mt.updateIcon_ === 'function' && !mt._mirrorGuarded) {
+                    const updateIcon = mt.updateIcon_;
+                    mt.updateIcon_ = function () {
+                        const prev = scope2._mirroringMute;
+                        scope2._mirroringMute = true;
+                        try { return updateIcon.apply(this, arguments); }
+                        finally { scope2._mirroringMute = prev; }
+                    };
+                    mt._mirrorGuarded = true;
                 }
             }
 
@@ -1511,7 +1534,7 @@ export class HOAST360 {
                     // nudge the level silenced the player outright, twice in one
                     // session (probes rhr9k0 and wsa46k, masterGain measured at
                     // 0.00). Touch keeps the panel and the mute toggle, which the
-                    // guard in muted() above now makes work on iOS; level lives
+                    // mirror guard on updateIcon_ above makes work on iOS; level lives
                     // on the hardware buttons there, as it does in every other
                     // mobile player.
                     const fine = !window.matchMedia
@@ -1548,13 +1571,10 @@ export class HOAST360 {
                             scopeV._setMasterGain(scopeV._uiMuted ? 0 : v);
                         // iOS fires no volumechange of its own, because the
                         // element's volume never actually moved, so the control
-                        // bar would never redraw without this. Flagged,
-                        // because MuteToggle.updateIcon_ answers it by writing
-                        // the muted element's state back into muted() - see the
-                        // guard in that setter.
-                        scopeV._muteSyncing = true;
-                        try { scopeV.videoPlayer.trigger('volumechange'); }
-                        finally { scopeV._muteSyncing = false; }
+                        // bar would never redraw without this. The mute toggle
+                        // answers it by mirroring the muted element into
+                        // muted(), which the guard on updateIcon_ drops.
+                        scopeV.videoPlayer.trigger('volumechange');
                         return scopeV.videoPlayer;
                     };
                 }
@@ -1731,6 +1751,7 @@ export class HOAST360 {
         if (this.sourceNode) try { this.sourceNode.disconnect(); } catch (e) { /* already disconnected */ }
         if (this._elementSink) { try { this._elementSink.disconnect(); } catch (e) { /* already disconnected */ } this._elementSink = null; }
         if (this._mutePin) { clearInterval(this._mutePin); this._mutePin = null; }
+        if (this._pinOnVolume) { this.videoPlayer.off('volumechange', this._pinOnVolume); this._pinOnVolume = null; }
         if (this._mediaSessionSync) { clearInterval(this._mediaSessionSync); this._mediaSessionSync = null; }
         this._pipInstalled = false;
         if (this._origMuted) { this.videoPlayer.muted = this._origMuted; this._origMuted = null; }
@@ -1799,6 +1820,7 @@ export class HOAST360 {
             // and restore the player's native muted() so the UI drives the
             // element again
             if (this._mutePin) { clearInterval(this._mutePin); this._mutePin = null; }
+            if (this._pinOnVolume) { this.videoPlayer.off('volumechange', this._pinOnVolume); this._pinOnVolume = null; }
             if (this._mediaSessionSync) { clearInterval(this._mediaSessionSync); this._mediaSessionSync = null; }
             if (this._origMuted) { this.videoPlayer.muted = this._origMuted; this._origMuted = null; }
             try {
