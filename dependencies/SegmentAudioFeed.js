@@ -1456,11 +1456,23 @@ export default class SegmentAudioFeed {
             // now (cold, with the fade-in). With time to spare the junction
             // waits for it; without, it jumps onto it, and _decodePendingAt
             // holds it there until the decode lands.
+            //
+            // Nor over one that is still being fetched: the junction lands on
+            // it and the wait above starts again there, with a whole chunk of
+            // slack. Jumping to the next decoded chunk instead lost a segment
+            // that arrived 2 s before it played, because the one before it
+            // never came (tests/player-audio, lost-then-late). Whichever of
+            // the two comes first is the target, and only that chunk's wait
+            // for its predecessor ends.
+            const bound = later ? later.t : this.nextT + HORIZON_S;
+            const inFlight = this._fetchPendingAfter(this.nextT + JOIN_TOL_S, bound);
             const pending = this._undecodedAfter(this.nextT + JOIN_TOL_S,
-                later ? later.t : this.nextT + HORIZON_S);
+                inFlight !== null ? inFlight : bound);
             if (pending) {
                 if (slack > HOLE_WAIT_SLACK_S) break;
                 later = pending;
+            } else if (inFlight !== null) {
+                later = { t: inFlight };
             }
             if (later) {
                 this.counters.holes++;
@@ -1519,6 +1531,15 @@ export default class SegmentAudioFeed {
         for (const p of this._sfPending)
             if (p.epoch === this.epoch && Math.abs(p.t - mediaT) <= JOIN_TOL_S) return true;
         return false;
+    }
+
+    // The start of the earliest fetch of the current epoch in flight that
+    // starts in (fromT, toT), or null.
+    _fetchPendingAfter(fromT, toT) {
+        let first = null;
+        for (const p of this._sfPending)
+            if (p.epoch === this.epoch && p.t > fromT && p.t < toT && (first === null || p.t < first)) first = p.t;
+        return first;
     }
 
     // The earliest ring chunk of the current epoch starting in (fromT, toT) with
