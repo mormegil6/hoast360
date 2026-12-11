@@ -201,7 +201,13 @@ export default class SegmentAudioFeed {
         this.strikes = [];
         this.retried = new Set();     // chunk keys whose decoder failed once on them: decoded once more
         this.failed = new Set();      // chunk keys given up: a hole until new bytes for it arrive
-        this._noPrev = new Set();     // chunk keys whose decode with their predecessor failed in the predecessor
+        // chunk keys to decode without their predecessor: a pair decode of
+        // them failed and the failure may be the predecessor's (on the
+        // decodeAudioData route, whichever half failed; on the WASM route,
+        // err.predecessor), or the WASM backend decoded them without it
+        // because its bytes had failed (prevUsed false). Cleared when new
+        // bytes for the chunk or its predecessor arrive (_onFrag).
+        this._noPrev = new Set();
         // chunk key -> { bad, tries, bust, pending, timer }: bytes of the
         // chunk that failed to decode (bad), downloads asked for since
         // (tries), whether the next one goes past a shared cache (bust), and
@@ -1099,7 +1105,12 @@ export default class SegmentAudioFeed {
         // one meanwhile. Otherwise its new bytes land with both slots given
         // to chunks that play after it, and on a slow device its decode
         // comes too late for its place (tests/player-audio,
-        // damaged-once-slow-device-playing). Not before a run starts: the
+        // damaged-once-slow-device-playing, decode 0.7 s: silent 160 ms and
+        // 180 ms). The WASM backend's decode of the successor without the
+        // failed bytes (prevUsed false) is what frees that slot early: the
+        // successor no longer fails behind its predecessor and waits for a
+        // decode again, so its slot falls free while the download is on its
+        // way and the chunk after it takes it. Not before a run starts: the
         // start binds to whatever chunk is decoded first, and holding a slot
         // then only put the start back, by up to 4.3 s where a decode takes
         // 0.9 s.
@@ -2092,8 +2103,12 @@ export default class SegmentAudioFeed {
         return false;
     }
 
-    // A chunk whose decode has failed at least once: given up, waiting for
-    // new bytes, or to be decoded once more.
+    // A chunk that is not waiting for its first decode with its
+    // predecessor: given up, waiting for new bytes, to be decoded once more
+    // after a decoder fault, or to be decoded without its predecessor
+    // (_noPrev, which also holds a chunk the WASM backend decoded cold
+    // without failing; such a chunk is in decoded, which _decodePendingAt
+    // checks first).
     _failedOnce(key) {
         return this.retried.has(key) || this._noPrev.has(key) || this.failed.has(key) || this._awaitingBytes(key);
     }
