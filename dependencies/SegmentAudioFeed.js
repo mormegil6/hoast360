@@ -379,6 +379,7 @@ export default class SegmentAudioFeed {
         this._seekTimer = null;
         this._wakeTimer = null;       // one extra pump where a wait ends (_wakeIn)
         this._wakeAt = 0;
+        this._nearShortLogged = false; // a pair refused by less than one packet has been logged (_decodeCall)
         this._wrapArmedAt = null;     // the element clock when the loop wrap's wake was last armed (_wrapDeadline)
         this._pump = this._pump.bind(this);
         this._pumpTimer = setInterval(this._pump, PUMP_MS);
@@ -1602,12 +1603,36 @@ export default class SegmentAudioFeed {
         return Math.ceil(Math.max(info.dops.preSkip, edit) * sr / 48000);
     }
 
+    // The most a whole-file decode (decodeAudioData) may trim from the
+    // front of what it is given, in samples at rate sr: the dOps pre-skip
+    // and the edit list's first media_time together. Encapsulation of Opus
+    // in ISOBMFF (v0.6.8) 4.4 has the edit list remove the priming samples
+    // and calls the pre-skip "informative only" then (WasmOpusBackend.js,
+    // presentWindow), so a decoder should apply one of them; one that
+    // applies both trims twice the pre-skip (624 samples here, where
+    // ffmpeg writes both). Chrome 157 trims exactly the pre-skip (measured
+    // in the review of weak point 5, 2026-12-11: every lone and pair
+    // decode one sample over the floor, at every context rate from 8 to
+    // 96 kHz). Counting only that made the floor exact to one sample, and
+    // a platform that trimmed a little more would have had every pair
+    // refused and every chunk decoded alone, cold, its front silenced,
+    // with nothing to say why. A pair short by less than this is placed
+    // up to this much off (6.5 ms here); damage that ends a decode early
+    // costs at least one whole packet, 960 samples in this stack's 20 ms
+    // frames, and is still refused.
+    _frontTrimMostSmp(epoch, sr) {
+        const info = this._initInfo(this._initFor(epoch));
+        if (!info) return Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
+        const edit = info.edit ? Math.ceil(info.edit.mediaTime * 48000 / info.timescale) : 0;
+        return Math.ceil((info.dops.preSkip + edit) * sr / 48000);
+    }
+
     // The fewest samples, at rate sr, that a whole-file decode of these
     // chunks in order (decodeAudioData) returns when it has decoded them all:
     // what their packets decode to (from the containers, _timingOf), less
-    // the pre-skip trimmed at the front (_preSkipSmp), and for the stream's
-    // last chunk less the padding its last sample's duration cuts off
-    // (Encapsulation of Opus in ISOBMFF 4.3.4, see keepRange in
+    // the most a decoder trims at the front (_frontTrimMostSmp), and for the
+    // stream's last chunk less the padding its last sample's duration cuts
+    // off (Encapsulation of Opus in ISOBMFF 4.3.4, see keepRange in
     // WasmOpusBackend.js), and one sample for the rate conversion. Where a
     // container cannot be read (a WebM stream), from the manifest's
     // durations less one longest Opus packet (MAX_OPUS_PACKET_SMP), which
@@ -1623,7 +1648,7 @@ export default class SegmentAudioFeed {
                 n = Math.min(n, Math.round((tm.end - tm.t0) * 48000 / info.timescale));
             smp += n;
         }
-        if (smp !== null) return Math.floor(smp * sr / 48000) - this._preSkipSmp(chunks[0].epoch, sr) - 1;
+        if (smp !== null) return Math.floor(smp * sr / 48000) - this._frontTrimMostSmp(chunks[0].epoch, sr) - 1;
         let s = 0;
         chunks.forEach(function (c) { s += c.dur; });
         return Math.floor(s * sr) - Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
@@ -1708,9 +1733,21 @@ export default class SegmentAudioFeed {
                 // be missing and pass, and that much of the predecessor was
                 // played in its place (tests/player-audio,
                 // chromium-pair-stops-short). (The WASM backend counts every
-                // packet's samples itself and throws.)
-                if (prev && ab && ab.length < self._fewestDecodedSmp([prev, entry], ab.sampleRate || self.ctx.sampleRate))
+                // packet's samples itself and throws.) A refusal by less than
+                // one longest Opus packet is more likely a platform that
+                // trims more than the floor allows than damage, and would
+                // repeat on every pair, each chunk then decoded cold: the
+                // first is logged with its numbers, so that shows.
+                const fewest = prev && ab ? self._fewestDecodedSmp([prev, entry], ab.sampleRate || self.ctx.sampleRate) : 0;
+                if (prev && ab && ab.length < fewest) {
+                    if (!self._nearShortLogged && fewest - ab.length < MAX_OPUS_PACKET_SMP * (ab.sampleRate || self.ctx.sampleRate) / 48000) {
+                        self._nearShortLogged = true;
+                        console.warn('SegmentAudioFeed: a pair decode at ' + entry.t.toFixed(3) + ' s returned ' + ab.length
+                            + ' samples, ' + (fewest - ab.length) + ' fewer than the ' + fewest
+                            + ' its containers allow; refused, and its chunk is decoded alone');
+                    }
                     throw new Error('pair decode stopped short (' + ab.length + ' samples)');
+                }
                 // A lone segment in the middle of the stream is decoded by a
                 // fresh decoder, as the WASM backend's cold decode is, and
                 // its front is discarded the same way (_storeDecoded
