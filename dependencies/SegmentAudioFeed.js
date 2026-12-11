@@ -1928,8 +1928,53 @@ export default class SegmentAudioFeed {
 
     // ---- scheduling --------------------------------------------------------
 
+    // WATCH THE CLOCK ITSELF FOR A JUMP BACKWARDS. Every rebuild until now
+    // hung off the element's 'seeking' and 'seeked' events, and the rewind
+    // an element performs for its own loop attribute does not reliably fire
+    // them. So at the wrap the media clock returned to zero while the feed
+    // went on waiting to place audio near the end of the clip, and there was
+    // silence for the whole of the second pass: reported on an iPhone Xs on
+    // 2026-08-29, where the picture looped correctly and the sound did not
+    // come back until the page was reloaded.
+    //
+    // Detected from the clock rather than from any event, so it covers the
+    // loop rewind, an engine that omits the events, and anything else that
+    // moves the playhead behind our back. The threshold is well above
+    // ordinary jitter and below any real seek.
+    //
+    // Also while the breaker is open (_pump): a wrap then must still clear
+    // the fetch keys, or the feed back after it never asks again for the
+    // segments of the pass before, and is silent until the next wrap while
+    // it reports 'feed' (tests/player-audio, outage-loop-wrap). A wrap while
+    // the sound in hand still plays ends that sound, which belongs to the
+    // pass before, and the hand-over comes with it (_flush), as on a seek.
+    _watchClock(el) {
+        const nowT = el.currentTime;
+        if (this._lastPumpT !== undefined && nowT < this._lastPumpT - 0.5 && !el.seeking) {
+            this.counters.resyncs++;
+            console.log('SegmentAudioFeed: clock jumped back ' + (this._lastPumpT - nowT).toFixed(2)
+                + 's with no seek event (loop rewind); rebuilding');
+            this._forgetFetched();
+            this._lastPumpT = nowT;
+            if (this.degraded) { if (this._holding) this._flush(RAMP_S); return; }
+            this._flush(0);
+            if (this.state === 'running') this.state = 'stalled';
+            if (!el.paused) this._resume();
+        } else {
+            this._lastPumpT = nowT;
+        }
+    }
+
     _pump() {
-        if (this.destroyed || this.degraded) return;
+        if (this.destroyed) return;
+        if (this.degraded) {
+            // while the breaker is open only the clock is watched: a loop
+            // wrap that came and went then is otherwise never seen
+            // (_watchClock)
+            const elD = this.getElement();
+            if (elD && !this._permanent) this._watchClock(elD);
+            return;
+        }
         this.pumpCount++;
         const el = this.getElement();
         if (!el) return;
@@ -1939,32 +1984,7 @@ export default class SegmentAudioFeed {
         if (this.pumpCount % 10 === 1)
             this.outputLatency = this.ctx.outputLatency || this.ctx.baseLatency || 0;
 
-        // WATCH THE CLOCK ITSELF FOR A JUMP BACKWARDS. Every rebuild until now
-        // hung off the element's 'seeking' and 'seeked' events, and the rewind
-        // an element performs for its own loop attribute does not reliably fire
-        // them. So at the wrap the media clock returned to zero while the feed
-        // went on waiting to place audio near the end of the clip, and there was
-        // silence for the whole of the second pass: reported on an iPhone Xs on
-        // 2026-08-29, where the picture looped correctly and the sound did not
-        // come back until the page was reloaded.
-        //
-        // Detected from the clock rather than from any event, so it covers the
-        // loop rewind, an engine that omits the events, and anything else that
-        // moves the playhead behind our back. The threshold is well above
-        // ordinary jitter and below any real seek.
-        const nowT = el.currentTime;
-        if (this._lastPumpT !== undefined && nowT < this._lastPumpT - 0.5 && !el.seeking) {
-            this.counters.resyncs++;
-            console.log('SegmentAudioFeed: clock jumped back ' + (this._lastPumpT - nowT).toFixed(2)
-                + 's with no seek event (loop rewind); rebuilding');
-            this._forgetFetched();
-            this._flush(0);
-            if (this.state === 'running') this.state = 'stalled';
-            this._lastPumpT = nowT;
-            if (!el.paused) this._resume();
-        } else {
-            this._lastPumpT = nowT;
-        }
+        this._watchClock(el);
 
         // A paused element loads nothing on either route, so paused time must
         // not count against the no-fragments watchdog: pressing play in a tab
@@ -2766,6 +2786,8 @@ export default class SegmentAudioFeed {
             if (this._probeTimer) { clearTimeout(this._probeTimer); this._probeTimer = null; }
             this._probeToken = null;
             this._probeAt = null;
+            clearInterval(this._pumpTimer);
+            this._pumpTimer = null;
             this.detach();
         }
         if (this.degraded) {
@@ -2785,8 +2807,9 @@ export default class SegmentAudioFeed {
         console.warn('SegmentAudioFeed: ' + (permanent ? 'handing the sound over to the element audio path for good'
             : 'stopping after decode failures; the sound already scheduled plays on while a probe tries again')
             + ' (' + reason + ')');
-        clearInterval(this._pumpTimer);
-        this._pumpTimer = null;
+        // The pump timer runs on for the clock watch alone (_pump,
+        // _watchClock), except when the sound is handed over for good
+        // (stopped above).
         if (this._wakeTimer) { clearTimeout(this._wakeTimer); this._wakeTimer = null; }
         // A breaker that opens again soon after a probe closed it goes on at
         // the pace the probes had reached; one that held for a while starts
@@ -2920,7 +2943,8 @@ export default class SegmentAudioFeed {
     // sound about to be needed and, if it decodes, it is in hand for the run
     // that follows. While the picture does not move nothing is tried and the
     // pace is kept. Only one probe is ever on its way, and none while one
-    // is due: no loop runs while the sound is handed over.
+    // is due: nothing but this and the pump's clock watch (_watchClock)
+    // runs while the sound is handed over.
     _probe() {
         if (this.destroyed || this._permanent || this.breaker !== 'open') return;
         const el = this.getElement();
@@ -3120,14 +3144,17 @@ export default class SegmentAudioFeed {
             if (!(rf && rf.bad)) self.failed.delete(k);
         });
         this.retried.clear();
-        // the watchdog and the freeze detector count from here: no pump ran
-        // while the breaker was open, and the element clock last seen then
+        // the watchdog and the freeze detector count from here: the pump
+        // only watched the clock for a wrap while the breaker was open
+        // (_watchClock), and the element clock last seen by the rest of it
         // read as frozen for that long, so the first pump took the sound
         // still in hand for a stall and cut it (tests/player-audio,
         // decoder-broken-then-back)
         this.lastFragAt = performance.now();
         this.lastElTChangedAt = performance.now();
-        if (!this._pumpTimer) this._pumpTimer = setInterval(function () { self._pump(); }, PUMP_MS);
+        // The pump timer ran on while the breaker was open (_degrade), on
+        // its own phase: restarting it here moved its ticks to the probe's
+        // moment.
         console.log('SegmentAudioFeed: probe ' + this.counters.probes + ' decoded; the feed runs again');
         if (this._holding) {
             clearTimeout(this._holding.timer);
@@ -3138,7 +3165,8 @@ export default class SegmentAudioFeed {
             return;
         }
         this._recovering = this._handedOver;
-        this._lastPumpT = undefined;
+        // _lastPumpT is kept: the clock watch read it up to now, and a wrap
+        // after its last tick is still seen by the next pump
         this._emitStatus();
         this._flush(0);
         if (this.state !== 'paused') this.state = 'stalled';
