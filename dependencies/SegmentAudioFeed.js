@@ -132,6 +132,16 @@ const UNDERRUN_FLOOR_S = 0.1;  // fade out when scheduled audio runs this low
 // never decided later than the underrun floor.
 const HOLE_WAIT_SLACK_S = UNDERRUN_FLOOR_S + PUMP_MS / 1000 + 0.25;
 const REJOIN_DEPTH_S = 2;      // and rejoin only with this much decoded again
+// A segment whose bytes cannot be decoded is downloaded again, never decoded
+// again as it is: a decoder given the same bytes fails the same way. At most
+// this many downloads after the first, the first at once (a transfer's fault
+// is usually gone a moment later) and each later one REFETCH_BACKOFF_MS
+// after the one before, doubling. Choices, not a standard's numbers: two
+// fit well inside the HORIZON_S a segment is normally fetched ahead, and a
+// segment damaged at its source comes back the same and is given up after
+// the first (_onRefetched).
+const REFETCH_MAX = 2;
+const REFETCH_BACKOFF_MS = 500;
 
 export default class SegmentAudioFeed {
 
@@ -181,9 +191,14 @@ export default class SegmentAudioFeed {
         this.lastFragAt = performance.now();
         this.sawAudioFrag = false;
         this.strikes = [];
-        this.retried = new Set();     // chunk keys whose decode failed once
-        this.failed = new Set();      // chunk keys that failed twice: a hole, never decoded again
-        this._noPrev = new Set();     // chunk keys whose decode with their predecessor failed
+        this.retried = new Set();     // chunk keys whose decoder failed once on them: decoded once more
+        this.failed = new Set();      // chunk keys given up: a hole until new bytes for it arrive
+        this._noPrev = new Set();     // chunk keys whose decode with their predecessor failed in the predecessor
+        // chunk key -> { bad, tries, bust, pending, timer }: bytes of the
+        // chunk that failed to decode (bad), downloads asked for since
+        // (tries), whether the next one goes past a shared cache (bust), and
+        // the one waited for (pending, also in _sfPending). See _refetch.
+        this._refetches = new Map();
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
@@ -416,6 +431,8 @@ export default class SegmentAudioFeed {
         try { this.feedBus.disconnect(); } catch (e) { /* already detached */ }
         this.ring = []; this.decoded.clear(); this.inits.clear(); this.inflight.clear();
         this._sfFetched.clear(); this._sfPending.clear(); this._deferredSince.clear();
+        this._refetches.forEach(function (rf) { if (rf.timer) clearTimeout(rf.timer); });
+        this._refetches.clear();
         if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
     }
 
@@ -842,8 +859,11 @@ export default class SegmentAudioFeed {
         // waits for it rather than decoding cold (see _ensureDecoded)
         const pending = { epoch: epochAtStart, t: t, dur: dur };
         this._sfPending.add(pending);
-        fetch(this._sf.aMedia(n), { cache: 'no-store' }).then(function (resp) {
+        const url = this._sf.aMedia(n);
+        let fromCache = false;
+        fetch(url, { cache: 'no-store' }).then(function (resp) {
             if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            fromCache = SegmentAudioFeed._fromCache(resp);
             return resp.arrayBuffer();
         }).then(function (ab) {
             self._sfPending.delete(pending);
@@ -853,7 +873,8 @@ export default class SegmentAudioFeed {
             if (epochAtStart !== self.epoch) return;
             self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                       representationId: '0', startTime: t, duration: dur,
-                                      last: self._sf != null && n === self._sf.lastN },
+                                      last: self._sf != null && n === self._sf.lastN,
+                                      url: url, fromCache: fromCache },
                            response: ab });
         }).catch(function (err) {
             self._sfPending.delete(pending);
@@ -939,7 +960,18 @@ export default class SegmentAudioFeed {
             dur: (typeof r.duration === 'number' && isFinite(r.duration) && r.duration > 0) ? r.duration : 5,
             bytes: new Uint8Array(e.response.slice(0)),
             last: !!r.last,
+            // where to download it again if its bytes cannot be decoded
+            // (dash.js's request carries its URL too), and whether the
+            // response came out of a shared cache (_refetch)
+            url: typeof r.url === 'string' ? r.url : null,
+            fromCache: !!r.fromCache,
         };
+        // The same bytes as a copy of this chunk that has already failed to
+        // decode (dash.js loading it again after a seek, or the sweep asking
+        // for it again) are not new bytes: they would fail the same way, so
+        // the chunk keeps its state, given up or waiting for a download.
+        const rf0 = this._refetches.get(this._key(entry.epoch, entry.t));
+        if (rf0 && rf0.bad && this._sameBytes(rf0.bad, entry.bytes)) return;
         // ordered insert; loads can complete out of order after retries
         let i = this.ring.length;
         while (i > 0 && this.ring[i - 1].t > entry.t + 0.001) i--;
@@ -951,15 +983,28 @@ export default class SegmentAudioFeed {
         if (same) this.ring[i - 1] = entry;
         else this.ring.splice(i, 0, entry);
         // New bytes for a chunk get a fresh try: a failure was about the
-        // bytes it had before (a damaged first fetch, re-fetched after a seek
-        // or at a loop wrap, must not stay a hole for good).
+        // bytes it had before (a damaged first fetch, downloaded again by
+        // _refetch, after a seek or at a loop wrap, must not stay a hole).
         const key = this._key(entry.epoch, entry.t);
         this.failed.delete(key); this._noPrev.delete(key); this.retried.delete(key); this._deferredSince.delete(key);
+        // and a download of it again that is still to come is not needed
+        if (rf0 && rf0.pending) {
+            this._sfPending.delete(rf0.pending); rf0.pending = null;
+            if (rf0.timer) { clearTimeout(rf0.timer); rf0.timer = null; }
+        }
         // and the chunk after it may now decode warm with these bytes
         const succ = this.ring[same ? i : i + 1];
         if (succ && succ.epoch === entry.epoch && Math.abs(succ.t - (entry.t + entry.dur)) < 0.060)
             this._noPrev.delete(this._key(succ.epoch, succ.t));
         this._pump();
+    }
+
+    // Every byte compared (_bytesEqual samples, for init segments).
+    _sameBytes(a, b) {
+        if (a === b) return true;
+        if (!a || !b || a.byteLength !== b.byteLength) return false;
+        for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+        return true;
     }
 
     _bytesEqual(a, b) {
@@ -1031,7 +1076,7 @@ export default class SegmentAudioFeed {
             const entry = this.ring[i];
             if (entry.t + entry.dur <= playhead || entry.t > hi) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.inflight.has(key) || this.failed.has(key)) continue;
+            if (this.inflight.has(key) || this.failed.has(key) || this._awaitingBytes(key)) continue;
             const prev = this._noPrev.has(key) ? null : this._contiguousPrev(i);
             if (this.decoded.has(key)) {
                 // A chunk decoded cold because its predecessor was missing
@@ -1097,17 +1142,26 @@ export default class SegmentAudioFeed {
     // Opus decoder so this segment's first samples come from a converged
     // state: the WASM backend goes on from it when it was the last segment
     // decoded, or pre-rolls on its last packets; decodeAudioData decodes it
-    // whole in front of this one. Not one that has failed to decode: it
-    // would fail this decode too.
+    // whole in front of this one. Not one whose bytes have failed to decode
+    // (given up, or waiting to be downloaded again): they would fail this
+    // decode too.
     _contiguousPrev(ringIndex) {
         const entry = this.ring[ringIndex];
         for (let i = ringIndex - 1; i >= 0; i--) {
             const c = this.ring[i];
             if (c.epoch !== entry.epoch) continue;
             if (Math.abs((c.t + c.dur) - entry.t) >= 0.060) return null;
-            return this.failed.has(this._key(c.epoch, c.t)) ? null : c;
+            const k = this._key(c.epoch, c.t);
+            return this.failed.has(k) || this._awaitingBytes(k) ? null : c;
         }
         return null;
+    }
+
+    // True while a chunk's bytes have failed to decode and a download of it
+    // again is asked for or on its way (_refetch).
+    _awaitingBytes(key) {
+        const rf = this._refetches.get(key);
+        return !!(rf && rf.pending);
     }
 
     // How close to playing a chunk may come before it stops waiting for its
@@ -1207,6 +1261,10 @@ export default class SegmentAudioFeed {
             self._decodeCostS += 0.3 * ((performance.now() - startedAt) / 1000 - self._decodeCostS);
             // a decoder that decodes is not broken, whatever failed before
             self.strikes = [];
+            // and these bytes are good: a later failure of new bytes for
+            // this chunk gets the whole budget of downloads again
+            const rf = self._refetches.get(key);
+            if (rf && !rf.pending && self._entryFor(key) === entry) rf.tries = 0;
             if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) return;
             self.counters.decodes++;
             self._storeDecoded(entry, prev, init, r.buffer, key, r.silencedSmp || 0);
@@ -1219,44 +1277,190 @@ export default class SegmentAudioFeed {
             // is the whole diagnosis and was invisible here until 2026-08-25
             if (self.counters.decodeFails <= 3)
                 console.warn('SegmentAudioFeed: decode failed:', (err && (err.message || err.name)) || err);
-            // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. A decode
-            // with a predecessor fails when any part of it that is read is bad
-            // (decodeAudioData reads the whole predecessor, and a result that
-            // stops short is rejected above; the WASM backend reads the
-            // predecessor's last packets after a discontinuity, and throws on
-            // a segment it cannot parse, a packet it cannot count, or more
-            // refused packets than it conceals). When the predecessor may be
-            // what failed, the chunk is tried once more alone; if that works,
-            // the predecessor was the bad one. decodeAudioData cannot say
-            // which half it could not read, so there that is every failure;
-            // the WASM backend marks a failure in the predecessor
-            // (err.predecessor), and any other failure (this chunk's own
-            // bytes, or a decoder that timed out) is retried with the
-            // predecessor still in front: a chunk is not decoded cold while
-            // its predecessor's bytes are good, since a cold decode loses its
-            // front (_storeDecoded). A chunk that fails gets one retry and is
-            // then given up for good, and the junction steps over it as a
-            // hole. It used to be re-decoded on every pump, and the failures of it and of its
-            // successor's pair decodes added up to the three strikes that
-            // turn the whole feed off: one damaged segment silenced the rest
-            // of the session (tests/player-audio, damaged-segment).
-            // The next step (the decode alone, the retry, or a start that was
-            // waiting for this chunk) is taken at once, not on the next
-            // timer pump: three attempts half a second apart cost a seek back
-            // over a damaged segment its whole first chunk
-            // (tests/player-audio, chromium-damaged-seek-back).
+            // Bytes that have since been replaced, the chunk's or the
+            // predecessor's in front of it (downloaded again by _refetch
+            // while this decode waited its turn): the failure was theirs,
+            // and the chunk gets a decode with the bytes there are now.
+            // Taken as the predecessor's failure, it would send the chunk
+            // cold although the predecessor has come good, and lose its
+            // front (_storeDecoded).
+            if (self._entryFor(key) !== entry
+                || (prev && self._entryFor(self._key(prev.epoch, prev.t)) !== prev)) { self._pump(); return; }
+            // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. What
+            // happens next depends on what failed.
+            // The predecessor, when it may be what failed: the chunk is
+            // decoded once more alone; if that works, the predecessor was the
+            // bad one. decodeAudioData cannot say which half of a pair it
+            // could not read (and a result that stops short is rejected
+            // above), so there that is every failure of a pair; the WASM
+            // backend marks bytes it cannot decode (err.damaged) and those
+            // of the predecessor (err.predecessor, after a discontinuity it
+            // pre-rolls on the predecessor's last packets). A chunk is not
+            // decoded cold while its predecessor's bytes are good, since a
+            // cold decode loses its front (_storeDecoded).
             if (prev && (!self.decodeBackend || (err && err.predecessor))) {
                 self._noPrev.add(key); self._pump(); return;
             }
+            // The chunk's own bytes: decoding them again gives the same
+            // result, so they are downloaded again (_refetch). The WASM
+            // backend says so with err.damaged. decodeAudioData rejects with
+            // an EncodingError exactly when it cannot decode the data (Web
+            // Audio API, decodeAudioData(): "If can decode is false, ...
+            // Let error be a DOMException whose name is EncodingError");
+            // its other rejections (a document no longer fully active, a
+            // detached buffer) are not about the bytes.
+            const bytesBad = self.decodeBackend ? !!(err && err.damaged)
+                : !!(err && err.name === 'EncodingError');
+            if (bytesBad) { self._refetch(entry, key); return; }
+            // The decoder itself (it would not load, build or reset in time,
+            // or a decode did not finish): the bytes may be good, so they are
+            // decoded once more, with the predecessor still in front.
             if (!self.retried.has(key)) { self.retried.add(key); self._pump(); return; }
-            // A strike the restart guard drops does not settle the chunk: it
-            // is tried again on a later timer pump (not at once, which would
-            // spin through the guard), so a decoder that is really broken
-            // still earns its strikes once the guard is over.
-            if (!self._strike()) { self.retried.delete(key); return; }
-            self.failed.add(key);
-            self._pump();
+            self._giveUp(key);
+            // The next step (the decode alone, the download, the retry, or a
+            // start that was waiting for this chunk) is taken at once, not on
+            // the next timer pump: three attempts half a second apart cost a
+            // seek back over a damaged segment its whole first chunk
+            // (tests/player-audio, chromium-damaged-seek-back).
         });
+    }
+
+    // The ring entry for a chunk key, or null.
+    _entryFor(key) {
+        for (let i = 0; i < this.ring.length; i++)
+            if (this._key(this.ring[i].epoch, this.ring[i].t) === key) return this.ring[i];
+        return null;
+    }
+
+    // GIVE A CHUNK UP: a hole the junction steps over, and never decoded
+    // again until new bytes for it arrive (_onFrag clears it then). It used
+    // to be re-decoded on every pump, and the failures of it and of its
+    // successor's pair decodes added up to the three strikes that turn the
+    // whole feed off: one damaged segment silenced the rest of the session
+    // (tests/player-audio, damaged-segment). It counts one strike, unless the
+    // restart guard drops it (_strike); either way the chunk stays given up,
+    // since a decoder that is really broken fails the chunks after it too,
+    // and those earn the strikes once the guard is over. Before, a chunk
+    // whose strike the guard dropped was decoded again on the next pump, and
+    // so on every pump for the guard's 10 s: about 25 failed decodes of one
+    // damaged segment in the review's trace (tests/player-audio,
+    // restart-guard-damaged).
+    _giveUp(key) {
+        const rf = this._refetches.get(key);
+        if (rf && rf.pending) { this._sfPending.delete(rf.pending); rf.pending = null; }
+        if (rf && rf.timer) { clearTimeout(rf.timer); rf.timer = null; }
+        this.failed.add(key);
+        this._strike();
+        this._pump();
+    }
+
+    // Whether a response came out of a shared cache's store rather than from
+    // the origin. RFC 9111 section 4: "When a stored response is used to
+    // satisfy a request without validation, a cache MUST generate an Age
+    // header field"; section 5.1: "The presence of an Age header field
+    // implies that the response was not generated or validated by the origin
+    // server for this request." The converse does not hold ("lack of an Age
+    // header field does not imply the origin was contacted"), so this is
+    // evidence one way only. Age is not a CORS-safelisted response header: a
+    // cross-origin response shows it only if the server exposes it, and
+    // reads as not from a cache otherwise.
+    static _fromCache(resp) {
+        try { return !!(resp && resp.headers && resp.headers.get('age') !== null); }
+        catch (e) { return false; }
+    }
+
+    // DOWNLOAD A CHUNK AGAIN WHOSE BYTES COULD NOT BE DECODED. A decoder
+    // given the same bytes fails the same way, so the chunk is not decoded
+    // again until new bytes arrive (_ensureDecoded skips it while this is
+    // pending, and _onFrag drops a copy identical to the failed one). The
+    // download is in _sfPending meanwhile, so the junction waits for it while
+    // there is time, as for any fetch (_fetchPendingAt), and the chunk after
+    // it waits for it, to be decoded warm, until its own cold deadline
+    // (_predecessorPending; _contiguousPrev does not offer bytes that
+    // failed). At most REFETCH_MAX downloads per chunk, spaced by
+    // REFETCH_BACKOFF_MS doubling; then, or with no URL to ask, or once the
+    // chunk is behind the playhead, it is given up.
+    //
+    // WHICH URL. The feed asks with cache mode "no-store", so the browser's
+    // own cache is not used (Fetch standard, cache mode "no-store": "Fetch
+    // behaves as if there is no HTTP cache at all"), and that mode also adds
+    // `Cache-Control: no-cache` and `Pragma: no-cache` to the request, by
+    // which the client "prefers a stored response not be used to satisfy the
+    // request without successful validation on the origin server" (RFC 9111
+    // section 5.2.1.4). A preference: a CDN may be configured to ignore it,
+    // and a validation that finds the origin's copy unchanged lets the cache
+    // serve the copy it stored. So when the damaged response came out of a
+    // shared cache (_fromCache), the download goes past it with a query
+    // parameter of its own: the cache key is "at a minimum, the request
+    // method and target URI" (RFC 9111 section 2), so the cache cannot match
+    // the stored copy and asks the origin. Only then: every such request
+    // costs the origin a download that no other viewer can share, and leaves
+    // an entry in the cache that nobody will ask for again. A response that
+    // did not come out of a cache is asked for again at the same URL.
+    _refetch(entry, key) {
+        let rf = this._refetches.get(key);
+        if (!rf) {
+            rf = { bad: null, tries: 0, bust: false, pending: null, timer: null };
+            this._refetches.set(key, rf);
+        }
+        rf.bad = entry.bytes;
+        if (entry.fromCache) rf.bust = true;
+        const el = this.getElement();
+        const behind = el && entry.t + entry.dur <= this._masterTime(el);
+        if (!entry.url || rf.tries >= REFETCH_MAX || behind) { this._giveUp(key); return; }
+        rf.tries++;
+        const pending = { epoch: entry.epoch, t: entry.t, dur: entry.dur };
+        this._sfPending.add(pending);
+        rf.pending = pending;
+        const self = this;
+        const delay = rf.tries === 1 ? 0 : REFETCH_BACKOFF_MS * Math.pow(2, rf.tries - 2);
+        rf.timer = setTimeout(function () {
+            rf.timer = null;
+            if (self.destroyed || self._refetches.get(key) !== rf || rf.pending !== pending) return;
+            let url = entry.url;
+            if (rf.bust) url += (url.indexOf('?') < 0 ? '?' : '&') + 'refetch='
+                + Math.round(performance.now()).toString(36) + '-' + rf.tries;
+            let fromCache = false;
+            fetch(url, { cache: 'no-store' }).then(function (resp) {
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                fromCache = SegmentAudioFeed._fromCache(resp);
+                return resp.arrayBuffer();
+            }).then(function (ab) {
+                self._onRefetched(entry, key, rf, pending, new Uint8Array(ab), fromCache, null);
+            }, function (e) {
+                self._onRefetched(entry, key, rf, pending, null, false, e);
+            });
+        }, delay);
+        this._pump();
+    }
+
+    _onRefetched(entry, key, rf, pending, bytes, fromCache, err) {
+        this._sfPending.delete(pending);
+        // superseded: given up, pruned, new bytes from elsewhere, or torn down
+        if (this.destroyed || this._refetches.get(key) !== rf || rf.pending !== pending) return;
+        rf.pending = null;
+        // a timeline rebased since: these bytes belong to the old one
+        if (this.degraded || entry.epoch !== this.epoch) return;
+        if (err) {
+            console.warn('SegmentAudioFeed: download of a damaged segment again failed: '
+                + ((err && err.message) || err));
+            this._refetch(entry, key);
+            return;
+        }
+        if (this._sameBytes(rf.bad, bytes)) {
+            // The same bytes: decoding them would fail the same way. A copy
+            // out of a cache may be the cache's alone, so the next download
+            // goes past it; a copy from the origin, or one that came past the
+            // cache already, is what the origin serves, and asking again
+            // would bring it once more.
+            if (fromCache && !rf.bust) { rf.bust = true; this._refetch(entry, key); return; }
+            this._giveUp(key);
+            return;
+        }
+        this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
+                                  representationId: '0', startTime: entry.t, duration: entry.dur,
+                                  last: entry.last, url: entry.url, fromCache: fromCache },
+                       response: bytes.buffer });
     }
 
     _initFor(epoch) {
@@ -1653,17 +1857,34 @@ export default class SegmentAudioFeed {
             // chunks and skip the real content in between as silence: every
             // pass after the first lost 6 to 8 seconds at fixed positions,
             // including most of the second half. Wait for the decode instead;
-            // the pump runs again when it lands. A chunk whose decode already
-            // failed once is not waited for, so a bad chunk cannot hold the
-            // chain for ever.
+            // the pump runs again when it lands. Only a first decode is
+            // waited for here, as long as it takes: every call into the
+            // decoder is bounded (WasmOpusBackend.js, DECODE_TIMEOUT_MS and
+            // the bounds on building and resetting the decoder), and a chunk
+            // decoded after its time is entered where playback has got to
+            // (_startNode), or the chain fades out at the underrun floor and
+            // rejoins with it; giving up a decode that is merely slow would
+            // lose the whole chunk.
             if (this._decodePendingAt(this.nextT)) break;
             const slack = this.nextCtx - now;
-            // Its retry, once the first decode has failed, is waited for while
-            // there is time, as a fetch is below, whether it has been started
-            // yet or still waits for a decode slot: the chain is held only as
-            // long as the junction could wait anyway. A retry that lands in
-            // time plays whole (tests/player-audio, bursts-decoder-hiccup).
-            if (this._retryPendingAt(this.nextT) && slack > HOLE_WAIT_SLACK_S) break;
+            // A chunk whose first decode has failed is decoded once more
+            // from its bytes (alone, or the decoder's retry; its download
+            // again is a fetch, _refetch, and waited for by the fetch rule
+            // below). That decode is waited for while there is time, as a
+            // fetch is, started or still waiting for a decode slot; a retry
+            // that lands in time plays whole (tests/player-audio,
+            // bursts-decoder-hiccup). Once there is no time left the
+            // junction steps over it only onto sound that is already
+            // decoded (hole handling below, `retrying`): landing on a later
+            // chunk that is not decoded either would give this one up for a
+            // wait that need not be any shorter, where this one's decode,
+            // if it lands late, is entered where playback has got to
+            // (_startNode). So the wait is one decode at most, and that is
+            // bounded (DECODE_TIMEOUT_MS in WasmOpusBackend.js). It used to
+            // be counted as a first decode, and so waited for through the
+            // pair decode and the decode alone.
+            const retrying = this._retryPendingAt(this.nextT);
+            if (retrying && slack > HOLE_WAIT_SLACK_S) break;
             // NOR IS A CHUNK THAT IS STILL BEING FETCHED, while there is time to
             // wait for it. The junction runs up to HORIZON_S ahead of the
             // playhead, so it reaches a chunk long before the chunk is due, and
@@ -1701,9 +1922,10 @@ export default class SegmentAudioFeed {
             const pending = this._undecodedAfter(this.nextT + JOIN_TOL_S,
                 inFlight !== null ? inFlight : bound);
             if (pending) {
-                if (slack > HOLE_WAIT_SLACK_S) break;
+                if (slack > HOLE_WAIT_SLACK_S || retrying) break;
                 later = pending;
             } else if (inFlight !== null) {
+                if (retrying) break;
                 later = { t: inFlight };
             }
             if (later) {
@@ -1788,30 +2010,39 @@ export default class SegmentAudioFeed {
     }
 
     // True when the encoded ring holds a chunk that starts at mediaT (within the
-    // join tolerance) and has no decoded form yet, and its decode has not
-    // already failed. Such a chunk is on its way, so the junction waits for it.
+    // join tolerance) with no decoded form yet and no failed decode: its
+    // first decode is on its way, or waits for its predecessor until its
+    // cold deadline (_ensureDecoded). The junction waits for it.
     _decodePendingAt(mediaT) {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.decoded.has(key) || this.retried.has(key)) continue;
+            if (this.decoded.has(key) || this._failedOnce(key)) continue;
             return true;
         }
         return false;
     }
 
+    // A chunk whose decode has failed at least once: given up, waiting for
+    // new bytes, or to be decoded once more.
+    _failedOnce(key) {
+        return this.retried.has(key) || this._noPrev.has(key) || this.failed.has(key) || this._awaitingBytes(key);
+    }
+
     // True when a chunk at mediaT whose first decode failed is to be decoded
-    // again: its retry is in flight, or waits for a decode slot
-    // (_ensureDecoded starts two at a time, in ring order). Waiting only for
-    // a retry already in flight let the junction step over one that had not
-    // been started yet.
+    // once more from the bytes it has: alone, after its predecessor failed
+    // (_noPrev), or again after the decoder itself failed (retried). In
+    // flight, or waiting for a decode slot (_ensureDecoded starts two at a
+    // time, in ring order): waiting only for one already in flight let the
+    // junction step over one that had not been started yet.
     _retryPendingAt(mediaT) {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.retried.has(key) && !this.failed.has(key) && !this.decoded.has(key)) return true;
+            if ((this.retried.has(key) || this._noPrev.has(key)) && !this.failed.has(key)
+                && !this._awaitingBytes(key) && !this.decoded.has(key)) return true;
         }
         return false;
     }
@@ -1833,7 +2064,11 @@ export default class SegmentAudioFeed {
     }
 
     // The earliest ring chunk of the current epoch starting in (fromT, toT) with
-    // no decoded form yet whose decode has not already failed, or null. Ends
+    // no decoded form yet that is still to be decoded, or null: not one given
+    // up, and not one waiting for a download (_fetchPendingAfter finds that
+    // one). A chunk to be decoded once more after a failure counts: jumping
+    // over it lost it even when its decode alone landed in time
+    // (tests/player-audio, damaged-segment). Ends
     // that chunk's predecessor wait, so it decodes on the next pump. Only
     // that one: the chunks after it keep waiting for their own predecessors
     // until their own deadlines. Ending every wait in the range made a chunk
@@ -1845,7 +2080,7 @@ export default class SegmentAudioFeed {
             const entry = this.ring[i];
             if (entry.epoch !== this.epoch || entry.t <= fromT || entry.t >= toT) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.decoded.has(key) || this.retried.has(key)) continue;
+            if (this.decoded.has(key) || this.failed.has(key) || this._awaitingBytes(key)) continue;
             if (!first || entry.t < first.t) first = entry;
         }
         if (first) this._deferredSince.set(this._key(first.epoch, first.t), -Infinity);
@@ -2199,10 +2434,18 @@ export default class SegmentAudioFeed {
         // a wait for a chunk that has left the ring will never be resolved,
         // and a failure is about bytes the ring no longer holds (new bytes
         // for a chunk still in the ring clear it in _onFrag)
-        if (this._deferredSince.size || this.failed.size || this._noPrev.size || this.retried.size) {
+        if (this._deferredSince.size || this.failed.size || this._noPrev.size || this.retried.size
+            || this._refetches.size) {
             const live = new Set(this.ring.map(function (c) { return self._key(c.epoch, c.t); }));
             [this._deferredSince, this.failed, this._noPrev, this.retried].forEach(function (m) {
                 m.forEach(function (_, k) { if (!live.has(k)) m.delete(k); });
+            });
+            // and a download of a chunk no longer in the ring is not waited for
+            this._refetches.forEach(function (rf, k) {
+                if (live.has(k)) return;
+                if (rf.pending) self._sfPending.delete(rf.pending);
+                if (rf.timer) clearTimeout(rf.timer);
+                self._refetches.delete(k);
             });
         }
     }

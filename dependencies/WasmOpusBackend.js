@@ -18,20 +18,27 @@
 //
 // CONTRACT. decode(ctx, initBytes, prevBytes, curBytes, opts) resolves to
 // { buffer, headSmp, silencedSmp, concealed, work }. buffer is an AudioBuffer
-// at the STREAM's rate (48 kHz), not the context's; the source nodes resample
-// on playout, and _storeDecoded reads its sampleRate. It holds every sample
-// curBytes presents, trimmed exactly as the container says (see presentWindow
-// and keepRange), preceded, when prevBytes is given, by headSmp samples of the
-// predecessor's own tail: the feed crossfades its junctions over those.
-// opts.last says curBytes is the presentation's last segment, whose last
-// sample may end the bitstream short of its frames; nothing else is trimmed
-// at the end unless an edit says so. silencedSmp counts the samples at the
-// front of curBytes' part that were decoded as pre-roll and replaced with
-// silence (see COLD_DISCARD_SMP). concealed counts packets libopus refused and
-// that were decoded as lost (see lostPackets). work counts the packets this
-// call decoded, pre-roll included. A rejection whose error has predecessor
-// set failed on prevBytes (see _preroll); any other failed on curBytes or in
-// the decoder itself.
+// at the STREAM's rate (48 kHz), not the context's; the source nodes
+// resample on playout, and _storeDecoded reads its sampleRate. It holds
+// every sample curBytes presents, trimmed exactly as the container says
+// (see presentWindow and keepRange), preceded, when prevBytes is given, by
+// headSmp samples of the predecessor's own tail: the feed crossfades its
+// junctions over those. opts.last says curBytes is the presentation's last
+// segment, whose last sample may end the bitstream short of its frames;
+// nothing else is trimmed at the end unless an edit says so. silencedSmp
+// counts the samples at the front of curBytes' part that were decoded as
+// pre-roll and replaced with silence (see COLD_DISCARD_SMP). concealed
+// counts packets libopus refused and that were decoded as lost (see
+// lostPackets). work counts the packets this call decoded, pre-roll
+// included. A rejection whose error has damaged set failed on bytes that
+// cannot be decoded as they are (a segment that does not parse, a packet
+// whose TOC cannot be read, more refused packets than are concealed, a
+// decode shorter than the packets): with predecessor set too, on prevBytes
+// (see _preroll), otherwise on curBytes. Decoding the same bytes again
+// gives the same result, so the feed downloads them again instead. Any
+// other rejection is the decoder's own (one that would not load, build or
+// reset in time, or a decode that did not finish, see DECODE_TIMEOUT_MS),
+// and the same bytes may decode on another try.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -446,6 +453,12 @@ const MAX_CONCEALED = 3;
 // standard's number.
 const DECODE_TIMEOUT_MS = 10000;
 
+// Marks an error as one in the bytes being decoded (see CONTRACT).
+function damaged(e) {
+    if (e && typeof e === 'object') e.damaged = true;
+    return e;
+}
+
 export class WasmOpusBackend {
     constructor() {
         this._dec = null;       // one decoder, kept while segments come in order
@@ -560,8 +573,9 @@ export class WasmOpusBackend {
     // _decodePcm to conceal.
     async _run(packets, durations, times, info, win, lastIdx) {
         if (!packets.length) return null;
+        let counts;
+        try { counts = packets.map(opusPacketSamples); } catch (e) { throw damaged(e); }
         this._fresh = false;
-        const counts = packets.map(opusPacketSamples);
         const first = this._frames;
         this._frames += packets.length;
         let r;
@@ -578,11 +592,11 @@ export class WasmOpusBackend {
         if (r.errors && r.errors.length) {
             const err = new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0]));
             err.refused = r.errors.map(function (x) { return x.frameNumber - first; });
-            throw err;
+            throw damaged(err);
         }
         const total = counts.reduce(function (a, x) { return a + x; }, 0);
         if (r.channelData[0].length !== total)
-            throw new Error('decoded ' + r.channelData[0].length + ' samples where the packets hold ' + total);
+            throw damaged(new Error('decoded ' + r.channelData[0].length + ' samples where the packets hold ' + total));
         const keep = [];
         let at = 0, kept = 0;
         for (let i = 0; i < packets.length; i++) {
@@ -611,12 +625,14 @@ export class WasmOpusBackend {
     // applying pre-skip as normal" that RFC 7845 section 4.6 asks for when the
     // pre-roll would reach back past the start. The predecessor has a
     // successor, so none of its samples is the bitstream's last. A failure
-    // here is marked as the predecessor's (err.predecessor), so the caller
-    // can tell a predecessor it cannot pre-roll on from a segment it cannot
-    // decode.
+    // here in the predecessor's bytes is marked as the predecessor's
+    // (err.predecessor), so the caller can tell a predecessor it cannot
+    // pre-roll on from a segment it cannot decode. A fault of the decoder
+    // itself is not the predecessor's, wherever it happens.
     async _preroll(prevBytes, info, win) {
         try {
-            const prev = parseSegment(toAb(prevBytes), info.trexDuration);
+            let prev;
+            try { prev = parseSegment(toAb(prevBytes), info.trexDuration); } catch (e) { throw damaged(e); }
             let i = prev.packets.length, n = 0;
             while (i > 0 && n < PREROLL_SMP + HEAD_SMP) n += opusPacketSamples(prev.packets[--i]);
             const pcm = await this._run(prev.packets.slice(i), prev.durations.slice(i),
@@ -624,7 +640,7 @@ export class WasmOpusBackend {
             return { packets: prev.packets.length - i,
                      head: pcm && pcm.map(function (c) { return c.subarray(Math.max(0, c.length - HEAD_SMP)); }) };
         } catch (e) {
-            if (e && typeof e === 'object') e.predecessor = true;
+            if (e && e.damaged) e.predecessor = true;
             throw e;
         }
     }
@@ -634,7 +650,11 @@ export class WasmOpusBackend {
             this._info = { bytes: initBytes, info: parseInit(toAb(initBytes)) };
         const info = this._info.info, win = presentWindow(info);
         await this._decoder(info.dops);
-        const cur = parseSegment(toAb(curBytes), info.trexDuration);
+        // outside the try below: nothing has been decoded, so the decoder
+        // still follows the segment it followed before (_last)
+        let cur;
+        try { cur = parseSegment(toAb(curBytes), info.trexDuration); }
+        catch (e) { throw damaged(e); }
         const lastIdx = last ? cur.packets.length - 1 : -1;
         let head = null, work = 0, body, concealed = 0;
         try {
@@ -709,7 +729,7 @@ export class WasmOpusBackend {
             const silenced = !prevBytes && !streamStart && body ? Math.min(body[0].length, COLD_DISCARD_SMP) : 0;
             if (silenced) body.forEach(function (c) { c.fill(0, 0, silenced); });
             const headLen = head ? head[0].length : 0, bodyLen = body ? body[0].length : 0;
-            if (headLen + bodyLen === 0) throw new Error('segment presents no samples');
+            if (headLen + bodyLen === 0) throw damaged(new Error('segment presents no samples'));
             const channelData = [];
             for (let c = 0; c < info.dops.ch; c++) {
                 const o = new Float32Array(headLen + bodyLen);
