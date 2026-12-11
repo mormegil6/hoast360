@@ -1091,7 +1091,8 @@ export default class SegmentAudioFeed {
             // The WASM backend keeps one decoder across segments decoded in
             // order and pre-rolls after a discontinuity (see its CONTRACT):
             // what comes back is this chunk's samples behind a short head of
-            // the predecessor's tail.
+            // the predecessor's tail, and how many of its first samples were
+            // pre-roll and are silence.
             decoded = this.decodeBackend.decode(this.ctx, init.bytes,
                                                 prev ? prev.bytes : null, entry.bytes,
                                                 { last: entry.last });
@@ -1113,7 +1114,7 @@ export default class SegmentAudioFeed {
                 // backend checks every packet and throws.)
                 if (prev && ab && ab.length < Math.round((prev.dur + 0.5 * entry.dur) * (ab.sampleRate || self.ctx.sampleRate)))
                     throw new Error('pair decode stopped short (' + ab.length + ' samples)');
-                return { buffer: ab };
+                return { buffer: ab, silencedSmp: 0 };
             });
         }
         decoded.then(function (r) {
@@ -1126,7 +1127,7 @@ export default class SegmentAudioFeed {
             self.strikes = [];
             if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) return;
             self.counters.decodes++;
-            self._storeDecoded(entry, prev, init, r.buffer, key);
+            self._storeDecoded(entry, prev, init, r.buffer, key, r.silencedSmp || 0);
             self._pump();
         }).catch(function (err) {
             self.inflight.delete(key);
@@ -1182,7 +1183,7 @@ export default class SegmentAudioFeed {
         return false;
     }
 
-    _storeDecoded(entry, prev, init, ab, key) {
+    _storeDecoded(entry, prev, init, ab, key, silencedSmp) {
         // The buffer's own rate: decodeAudioData resamples to the context rate
         // so this is identical on the native path, but the WASM backend returns
         // the stream's 48 kHz and the source nodes resample on playout instead.
@@ -1242,17 +1243,24 @@ export default class SegmentAudioFeed {
         const tmp = new Float32Array(span);
         // A cold decode in the middle of the stream (a live join, a seek, or a
         // predecessor that never arrived) starts from an unconverged decoder,
-        // whose first frames can be far too loud (see _ensureDecoded). Fade
-        // across the pre-roll Opus asks for. The stream's real start is exempt:
-        // there the encoder started cold too, so the decode is exact.
-        const fadeSmp = (!prev && entry.t >= JOIN_TOL_S) ? Math.min(span, Math.round(OPUS_PREROLL_S * sr)) : 0;
+        // whose first frames can be far too loud (see _ensureDecoded). The
+        // WASM backend has already silenced the first 3840 samples, the
+        // pre-roll RFC 7845 section 4.6 says to decode and discard
+        // (silencedSmp); the fade starts where that silence ends, while the
+        // output is still converging. decodeAudioData silences nothing, so
+        // there the fade covers the pre-roll itself. The stream's real start
+        // is exempt: there the encoder started cold too, so the decode is
+        // exact.
+        const cold = !prev && entry.t >= JOIN_TOL_S;
+        const skip = Math.min(span, silencedSmp || 0);
+        const fadeSmp = cold ? Math.min(span - skip, Math.round(OPUS_PREROLL_S * sr)) : 0;
         for (let c = 0; c < ab.numberOfChannels; c++) {
             ab.copyFromChannel(tmp, c, offset);
-            for (let k = 0; k < fadeSmp; k++) tmp[k] *= 0.5 - 0.5 * Math.cos(Math.PI * k / fadeSmp);
+            for (let k = 0; k < fadeSmp; k++) tmp[skip + k] *= 0.5 - 0.5 * Math.cos(Math.PI * k / fadeSmp);
             out.copyToChannel(tmp, c, 0);
         }
         this.decoded.set(key, { t: tEff, dur: (span - preSmp) / sr, preS: preSmp / sr, buffer: out, lastUse: performance.now(),
-                                cold: fadeSmp > 0, key: key });
+                                cold: cold, key: key });
         // Only now: the page's onReady connects the feed, which pumps, and a
         // pump before the chunk is stored saw it neither decoded nor in flight
         // and decoded the first chunk a second time (a whole decode added to

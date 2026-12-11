@@ -17,7 +17,7 @@
 // backend once built the decoder from source.
 //
 // CONTRACT. decode(ctx, initBytes, prevBytes, curBytes, opts) resolves to
-// { buffer, headSmp, work }. buffer is an AudioBuffer
+// { buffer, headSmp, silencedSmp, work }. buffer is an AudioBuffer
 // at the STREAM's rate (48 kHz), not the context's; the source nodes resample
 // on playout, and _storeDecoded reads its sampleRate. It holds every sample
 // curBytes presents, trimmed exactly as the container says (see presentWindow
@@ -25,8 +25,10 @@
 // predecessor's own tail: the feed crossfades its junctions over those.
 // opts.last says curBytes is the presentation's last segment, whose last
 // sample may end the bitstream short of its frames; nothing else is trimmed
-// at the end unless an edit says so. work counts the packets this call
-// decoded, pre-roll included.
+// at the end unless an edit says so. silencedSmp counts the samples at the
+// front of curBytes' part that were decoded as pre-roll and replaced with
+// silence (see RFC_PREROLL_SMP). work counts the packets this call decoded,
+// pre-roll included.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -40,8 +42,9 @@
 // discarding the output) at least 3840 samples (80 ms) prior to the seek
 // target in order to ensure that the output audio is correct by the time it
 // reaches the seek target." Without prevBytes the decoder starts fresh on
-// curBytes, which is exact at the stream's start; anywhere else its first
-// output has not converged, which the feed's cold fade is for.
+// curBytes, which is exact at the stream's start; anywhere else the first
+// 3840 samples it decodes are that pre-roll, and are silenced (see
+// RFC_PREROLL_SMP).
 
 // The decoder bundle is NOT imported through the build. It embeds its WASM
 // as a yEnc-encoded string, and any re-encoding pass - babel transcoding,
@@ -361,6 +364,20 @@ function keepRange(n, t, dur, ts, win, lastOfStream) {
 // under 1e-6 for about a fifth of one 2 s segment's decode, paid only after a
 // discontinuity.
 const PREROLL_SMP = 19200;
+// A cold decode in the middle of the stream has no earlier packets to pre-roll
+// on, so its own first samples are the pre-roll: RFC 7845 section 4.6 asks
+// for their output to be discarded, and at least 3840 of them. They are
+// replaced with silence rather than cut, so the chunk keeps its place and its
+// length: the feed finds decoded chunks by their start. Only the RFC's
+// minimum is silenced here, because every sample silenced is audio lost after
+// a hole or a seek. The output after it is still converging, which is what
+// the feed's cold fade, starting where the silence ends, is for: measured
+// (2026-12-11) by decoding every mid-stream segment cold against one pass
+// over the stream, the largest error after the 3840 silenced samples was
+// 6.4e-2 on the test fixture's gated tones and 7.2e-2 on the "directions"
+// clip, with medians over the segments of 6.0e-2 and 3.6e-3. Those are cold
+// decodes, not decodes after a pre-roll on the predecessor as above.
+const RFC_PREROLL_SMP = 3840;
 // The predecessor's tail returned ahead of each segment, for the feed's
 // junction crossfade (XF_SMP in SegmentAudioFeed.js, which must not exceed it).
 export const HEAD_SMP = 960;
@@ -409,7 +426,7 @@ export class WasmOpusBackend {
             const out = ctx.createBuffer(pcm.channelData.length, pcm.channelData[0].length, 48000);
             for (let c = 0; c < pcm.channelData.length; c++)
                 out.copyToChannel(pcm.channelData[c], c, 0);
-            return { buffer: out, headSmp: pcm.headSmp, work: pcm.work };
+            return { buffer: out, headSmp: pcm.headSmp, silencedSmp: pcm.silencedSmp, work: pcm.work };
         });
     }
 
@@ -543,6 +560,12 @@ export class WasmOpusBackend {
             }
             const body = await this._run(cur.packets, cur.durations, cur.times, info, win, lastIdx);
             work += cur.packets.length;
+            // a cold start anywhere but the stream's own start (where the
+            // encoder started cold too and the pre-skip covers it); a segment
+            // with no tfdt cannot show it is the start
+            const streamStart = cur.times[0] != null && cur.times[0] <= win.start;
+            const silenced = !prevBytes && !streamStart && body ? Math.min(body[0].length, RFC_PREROLL_SMP) : 0;
+            if (silenced) body.forEach(function (c) { c.fill(0, 0, silenced); });
             const headLen = head ? head[0].length : 0, bodyLen = body ? body[0].length : 0;
             if (headLen + bodyLen === 0) throw new Error('segment presents no samples');
             const channelData = [];
@@ -556,7 +579,7 @@ export class WasmOpusBackend {
                 bytes: curBytes,
                 head: channelData.map(function (c) { return c.slice(Math.max(0, c.length - HEAD_SMP)); }),
             };
-            return { channelData: channelData, headSmp: headLen,
+            return { channelData: channelData, headSmp: headLen, silencedSmp: silenced,
                      work: { packets: work, segmentPackets: cur.packets.length } };
         } catch (e) {
             // the decoder's state is no longer that of any whole segment
