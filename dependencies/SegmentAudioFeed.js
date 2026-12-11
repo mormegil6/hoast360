@@ -142,6 +142,14 @@ const REJOIN_DEPTH_S = 2;      // and rejoin only with this much decoded again
 // the first (_onRefetched).
 const REFETCH_MAX = 2;
 const REFETCH_BACKOFF_MS = 500;
+// How long one decodeAudioData call may take before the feed stops waiting
+// for it. The Web Audio API bounds nothing here, and a call that never
+// settles kept its chunk a first decode in flight for ever: the junction
+// waited for it (_decodePendingAt) and the rest of the stream was silent
+// (tests/player-audio, chromium-decoder-hangs). The same bound as the WASM
+// backend's own (DECODE_TIMEOUT_MS in WasmOpusBackend.js), ten times the
+// slowest device the feed is tested for. A choice, not a standard's number.
+const NATIVE_DECODE_TIMEOUT_MS = 10000;
 
 export default class SegmentAudioFeed {
 
@@ -1259,7 +1267,20 @@ export default class SegmentAudioFeed {
             let len = 0; parts.forEach(function (p) { len += p.byteLength; });
             const buf = new Uint8Array(len);
             let o = 0; parts.forEach(function (p) { buf.set(p, o); o += p.byteLength; });
-            decoded = this.ctx.decodeAudioData(buf.buffer).then(function (ab) {
+            // Bounded (NATIVE_DECODE_TIMEOUT_MS). A timeout is the
+            // decoder's fault, not the bytes' (it is no EncodingError), so
+            // the decode catch below decodes the chunk once more and then
+            // gives it up. A late answer from the abandoned call is ignored.
+            let timer = null;
+            const bounded = Promise.race([
+                this.ctx.decodeAudioData(buf.buffer),
+                new Promise(function (_, rej) {
+                    timer = setTimeout(function () {
+                        rej(new Error('decodeAudioData timed out after ' + NATIVE_DECODE_TIMEOUT_MS + 'ms'));
+                    }, NATIVE_DECODE_TIMEOUT_MS);
+                }),
+            ]).finally(function () { if (timer) clearTimeout(timer); });
+            decoded = bounded.then(function (ab) {
                 // A pair decode must cover both halves. decodeAudioData can
                 // read the predecessor and stop at a damaged second half
                 // without failing, and tail-anchoring that output would
@@ -1903,8 +1924,10 @@ export default class SegmentAudioFeed {
             // including most of the second half. Wait for the decode instead;
             // the pump runs again when it lands. Only a first decode is
             // waited for here, as long as it takes: every call into the
-            // decoder is bounded (WasmOpusBackend.js, DECODE_TIMEOUT_MS and
-            // the bounds on building and resetting the decoder), and a chunk
+            // decoder is bounded (on the WASM route DECODE_TIMEOUT_MS and the
+            // bounds on building and resetting the decoder in
+            // WasmOpusBackend.js; on the decodeAudioData route
+            // NATIVE_DECODE_TIMEOUT_MS), and a chunk
             // decoded after its time is entered where playback has got to
             // (_startNode), or the chain fades out at the underrun floor and
             // rejoins with it; giving up a decode that is merely slow would
@@ -1924,7 +1947,8 @@ export default class SegmentAudioFeed {
             // wait that need not be any shorter, where this one's decode,
             // if it lands late, is entered where playback has got to
             // (_startNode). So the wait is one decode at most, and that is
-            // bounded (DECODE_TIMEOUT_MS in WasmOpusBackend.js). It used to
+            // bounded (DECODE_TIMEOUT_MS in WasmOpusBackend.js,
+            // NATIVE_DECODE_TIMEOUT_MS for decodeAudioData). It used to
             // be counted as a first decode, and so waited for through the
             // pair decode and the decode alone.
             const retrying = this._retryPendingAt(this.nextT);
