@@ -227,6 +227,7 @@ export default class SegmentAudioFeed {
         this.decoded = new Map();    // key -> { t, dur, buffer, lastUse }
         this.inflight = new Set();
         this.nodes = [];             // { src, gain, ctxStart, endCtx, key }
+        this.runFirstCtx = null;     // context time this run's first node starts at (_audibleEnd)
         this.anchor = null;          // { ctxAt, mediaAt }: media m plays at ctxAt + (m - mediaAt)
         this.nextT = null;           // media time of the next junction
         this.nextCtx = null;         // context time of the next junction
@@ -2515,6 +2516,7 @@ export default class SegmentAudioFeed {
             g.gain.value = 1;
         }
         try { src.start(when, offsetS); } catch (e) { return; }
+        if (this.runFirstCtx === null) this.runFirstCtx = when;
         rec.lastUse = performance.now();
         if (this._recovering) {
             // when is on the context's sample grid (above), and the page
@@ -2719,6 +2721,7 @@ export default class SegmentAudioFeed {
             setTimeout(function () { try { n.gain.disconnect(); } catch (e) { /* already detached */ } }, (t0 - now + fadeS + 0.05) * 1000);
         });
         this.anchor = null;
+        this.runFirstCtx = null;
         this.nextT = null;
         this.nextCtx = null;
         this._pendingTrim = 0;
@@ -2879,9 +2882,16 @@ export default class SegmentAudioFeed {
     }
 
     // The context time at which the sound already scheduled runs out: the
-    // end of the nodes that play on from now without a gap between them.
+    // end of the nodes that play on without a gap between them, from now or,
+    // while a run has not started yet, from its first node. The lead
+    // between a run's start and its first node (START_LEAD_S, or a start
+    // placed later) is not a gap: nothing before it belongs to the run.
+    // Counting it as one handed the sound over at once when the breaker
+    // opened in that lead, and cut seconds of good sound already scheduled
+    // (tests/player-audio, outage-at-start).
     _audibleEnd(now) {
         let end = now;
+        if (this.runFirstCtx !== null && this.runFirstCtx > now) end = this.runFirstCtx;
         for (let i = 0; i < this.nodes.length; i++) {
             const n = this.nodes[i];
             if (n.ctxStart > end + 0.001) break;
