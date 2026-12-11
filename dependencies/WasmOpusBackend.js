@@ -435,6 +435,16 @@ export const HEAD_SMP = 960;
 // segment is refused. A choice, not a standard's number: at this stream's
 // 20 ms packets, at most 60 ms of concealed audio in a 2 s segment.
 const MAX_CONCEALED = 3;
+// How long one call to the library's decodeFrames may take. The worker
+// variant answers through a message, and a worker that has died never
+// answers: the decode would then wait for ever, and every decode queued
+// behind it (the queue is serial), and the feed would wait for them with no
+// error to act on. A 2 s segment of 16 channels decodes in about 40 ms on a
+// desktop (measured 2026-12-11, weak point 1) and the slowest device the feed
+// is tested for is modelled at 1 s, so the bound is ten times that, the same
+// as the decoder's own instantiation and reset bounds below. A choice, not a
+// standard's number.
+const DECODE_TIMEOUT_MS = 10000;
 
 export class WasmOpusBackend {
     constructor() {
@@ -554,7 +564,17 @@ export class WasmOpusBackend {
         const counts = packets.map(opusPacketSamples);
         const first = this._frames;
         this._frames += packets.length;
-        const r = await this._dec.decodeFrames(packets);
+        let r;
+        try {
+            r = await this._withTimeout(Promise.resolve(this._dec.decodeFrames(packets)),
+                                        DECODE_TIMEOUT_MS, 'Opus decode');
+        } catch (e) {
+            // A decode that threw or did not finish leaves the decoder in no
+            // known state, and a worker that did not answer may never answer
+            // again: drop it, so the next call builds a new one (_decoder).
+            this._drop();
+            throw e;
+        }
         if (r.errors && r.errors.length) {
             const err = new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0]));
             err.refused = r.errors.map(function (x) { return x.frameNumber - first; });
@@ -708,6 +728,13 @@ export class WasmOpusBackend {
             this._last = null;
             throw e;
         }
+    }
+
+    // Forget the decoder; the next call builds a new one.
+    _drop() {
+        const d = this._dec;
+        this._dec = null; this._cfgKey = null; this._last = null;
+        if (d) { try { d.free(); } catch (e) { /* already broken */ } }
     }
 
     destroy() {
