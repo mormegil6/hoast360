@@ -253,11 +253,16 @@ const HANDOVER_LEAD_S = 0.25;
 //              asked for since, and whether the next goes past a shared
 //              cache (_refetch)
 // The phase changes only along PHASES (_setPhase, which refuses any other
-// change, logs it and counts it in counters.badPhase; the listening test
-// fails a run in which one happened). buf is held apart from the phase: a
-// decode that lands keeps its sound whatever the bytes need next, and a
-// cold sound plays while its warm decode runs. New bytes make a record due,
-// or done where it holds sound; leaving the ring makes it absent.
+// change, logs it and counts it in counters.badPhase; a caller whose change
+// is refused does nothing more with the record). buf is held apart from the
+// phase: a decode that lands keeps its sound whatever the bytes need next,
+// and a cold sound plays while its warm decode runs. New bytes make a
+// record due, or done where it holds sound; leaving the ring makes it
+// absent. The flags beside the phase are not free either: what each phase
+// requires of them is written in _recordFault and checked whenever a
+// record's phase changes and for every record after each pump
+// (_checkRecords), a breach logged and counted in counters.badRecord. The
+// listening test fails a run in which either counter is not zero.
 const PHASES = {
     absent: ['due', 'done'],
     due: ['done', 'refetch', 'failed', 'absent'],
@@ -344,7 +349,7 @@ export default class SegmentAudioFeed {
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
-            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0 };
+            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0, badRecord: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         this.fadedAt = [];
@@ -1353,7 +1358,50 @@ export default class SegmentAudioFeed {
             return false;
         }
         sg.phase = to;
+        this._checkRecord(sg);
         return true;
+    }
+
+    // What is wrong with a record, or null: each phase's requirements of the
+    // record's other fields (see PHASES).
+    _recordFault(sg) {
+        const ph = sg.phase;
+        if (!sg.entry !== (ph === 'absent')) return ph + (sg.entry ? ' with' : ' without') + ' bytes in hand';
+        if (sg.entry && sg.entry.seg !== sg) return 'bytes in hand that belong to another record';
+        if (ph === 'done' && !sg.buf) return 'done without decoded sound';
+        if (ph === 'refetch' && (!sg.bad || sg.tries < 1)) return 'refetch without failed bytes or a download counted';
+        if (ph !== 'refetch' && sg.refetchTimer) return 'a download again timed in phase ' + ph;
+        if (ph === 'absent' && (sg.alone || sg.faulted || sg.waitEnded || sg.bad || sg.tries || sg.bust))
+            return 'absent with the state of bytes it no longer holds';
+        if (sg.decodes < 0 || sg.fetches < 0) return 'a negative count of decodes or downloads';
+        return null;
+    }
+
+    _recordBreach(what) {
+        if (this.counters.badRecord++ < 5) console.error('SegmentAudioFeed: segment record ' + what);
+    }
+
+    _checkRecord(sg) {
+        const f = this._recordFault(sg);
+        if (f) this._recordBreach('at ' + sg.t.toFixed(3) + ' s: ' + f);
+    }
+
+    // Every record (_recordFault), and the two things kept beside them: the
+    // ring holds exactly the bytes in hand of the records, and the decode
+    // slots taken (_decoding) are the records with a decode running.
+    _checkRecords() {
+        let held = 0, decoding = 0;
+        const self = this;
+        this.segs.forEach(function (sg) {
+            if (sg.entry) held++;
+            if (sg.decodes > 0) decoding++;
+            self._checkRecord(sg);
+        });
+        const ringOk = held === this.ring.length && this.ring.every(function (e) {
+            return e.seg && e.seg.entry === e && self.segs.get(e.seg.key) === e.seg;
+        });
+        if (!ringOk) this._recordBreach('ring and records disagree: ' + this.ring.length + ' entries, ' + held + ' records with bytes');
+        if (decoding !== this._decoding) this._recordBreach('decode slots: ' + this._decoding + ' taken, ' + decoding + ' records decoding');
     }
 
     // A record that holds nothing and is asked for nothing is dropped.
@@ -1958,11 +2006,15 @@ export default class SegmentAudioFeed {
     // download again and without a strike: _onFrag drops the same bytes
     // when they come again, and new bytes clear it.
     _markBad(entry, sg) {
-        sg.bad = entry.bytes;
-        this._setPhase(sg, 'failed');
+        this._cancelRefetch(sg);
+        if (this._setPhase(sg, 'failed')) sg.bad = entry.bytes;
     }
 
     _refetch(entry, sg) {
+        // a chunk given up meanwhile stays given up (PHASES has no way from
+        // failed to refetch), and one whose bytes have left the ring has
+        // nothing to download again
+        if (sg.phase === 'failed' || sg.phase === 'absent' || sg.entry !== entry) return;
         sg.bad = entry.bytes;
         if (entry.fromCache) sg.bust = true;
         const el = this.getElement();
@@ -1970,7 +2022,7 @@ export default class SegmentAudioFeed {
         if (!entry.url || sg.tries >= REFETCH_MAX || behind) { this._giveUp(sg); return; }
         sg.tries++;
         this._cancelRefetch(sg);
-        this._setPhase(sg, 'refetch');
+        if (!this._setPhase(sg, 'refetch')) return;
         const id = sg.refetchId;
         const self = this;
         const delay = sg.tries === 1 ? 0 : REFETCH_BACKOFF_MS * Math.pow(2, sg.tries - 2);
@@ -2255,7 +2307,9 @@ export default class SegmentAudioFeed {
         if (this.destroyed) return;
         this._deadlineS = Infinity;
         this._pumpOnce();
-        if (this.destroyed || this._permanent) return;
+        if (this.destroyed) return;
+        this._checkRecords();
+        if (this._permanent) return;
         this._wrapDeadline();
         if (this._deadlineS < Infinity) this._wakeIn(this._deadlineS * 1000);
     }
