@@ -204,6 +204,50 @@ const HANDOVER_FADE_S = 0.050;
 // schedules on the context clock is still ahead (a timer can run late on a
 // busy main thread). A choice, not a standard's number.
 const HANDOVER_LEAD_S = 0.25;
+// ONE RECORD PER SEGMENT. Everything the feed knows about one audio segment
+// is in one record (this.segs, by _key; made by _segAt):
+//   entry      the bytes in hand, also in this.ring, which orders them by
+//              time; null when none are
+//   buf        the decoded sound the scheduler places (_storeDecoded), or
+//              null; a cold one is replaced when it is decoded warm again
+//   phase      what the bytes need next:
+//                absent   no bytes in hand
+//                due      a decode: the first, or once more after a failure
+//                         (alone, faulted below)
+//                done     decoded; nothing more unless buf is cold and its
+//                         predecessor has come (_ensureDecoded)
+//                refetch  the bytes failed to decode, and a download of
+//                         them again is asked for or on its way (_refetch)
+//                failed   given up until new bytes arrive: a hole
+//   decodes    decodes of it running, each in one of the two decode slots
+//   fetches    downloads of it on their way (_sfFetch); n and asked: its
+//              segment number, and whether it has been asked for since the
+//              last discontinuity (_forgetFetched), so it is asked for once
+//   alone      decode it without its predecessor: a pair decode failed in a
+//              way that may be the predecessor's (on the decodeAudioData
+//              route whichever half failed, on the WASM route
+//              err.predecessor), or the WASM backend decoded it without the
+//              predecessor, whose bytes had failed (prevUsed false); cleared
+//              when new bytes for it or its predecessor arrive (_onFrag)
+//   faulted    the decoder itself failed on it once
+//   waitEnded  the junction has ended its wait for its predecessor
+//              (_schedule)
+//   bad, tries, bust  bytes of it that failed to decode, downloads of it
+//              asked for since, and whether the next goes past a shared
+//              cache (_refetch)
+// The phase changes only along PHASES (_setPhase, which refuses any other
+// change, logs it and counts it in counters.badPhase; the listening test
+// fails a run in which one happened). buf is held apart from the phase: a
+// decode that lands keeps its sound whatever the bytes need next, and a
+// cold sound plays while its warm decode runs. New bytes make a record due,
+// or done where it holds sound; leaving the ring makes it absent.
+const PHASES = {
+    absent: ['due', 'done'],
+    due: ['done', 'refetch', 'failed', 'absent'],
+    done: ['due', 'refetch', 'failed', 'absent'],
+    refetch: ['due', 'done', 'failed', 'absent'],
+    failed: ['due', 'done', 'absent'],
+};
 
 export default class SegmentAudioFeed {
 
@@ -241,9 +285,9 @@ export default class SegmentAudioFeed {
             scope._applyShift();
         });
         this.inits = new Map();     // representationId -> { bytes, epoch, timecodeScale }
-        this.ring = [];              // { epoch, t, dur, bytes } sorted by t
-        this.decoded = new Map();    // key -> { t, dur, buffer, lastUse }
-        this.inflight = new Set();
+        this.ring = [];              // { epoch, t, dur, bytes, seg, ... } sorted by t: the entries of segs
+        this.segs = new Map();       // key -> the segment's record (see PHASES)
+        this._decoding = 0;          // records with a decode running (the decode slots taken)
         this.nodes = [];             // { src, gain, ctxStart, endCtx, key }
         this.runFirstCtx = null;     // context time this run's first node starts at (_audibleEnd)
         this.anchor = null;          // { ctxAt, mediaAt }: media m plays at ctxAt + (m - mediaAt)
@@ -280,24 +324,10 @@ export default class SegmentAudioFeed {
         this.lastFragAt = performance.now();
         this.sawAudioFrag = false;
         this.strikes = [];
-        this.retried = new Set();     // chunk keys whose decoder failed once on them: decoded once more
-        this.failed = new Set();      // chunk keys given up: a hole until new bytes for it arrive
-        // chunk keys to decode without their predecessor: a pair decode of
-        // them failed and the failure may be the predecessor's (on the
-        // decodeAudioData route, whichever half failed; on the WASM route,
-        // err.predecessor), or the WASM backend decoded them without it
-        // because its bytes had failed (prevUsed false). Cleared when new
-        // bytes for the chunk or its predecessor arrive (_onFrag).
-        this._noPrev = new Set();
-        // chunk key -> { bad, tries, bust, pending, timer }: bytes of the
-        // chunk that failed to decode (bad), downloads asked for since
-        // (tries), whether the next one goes past a shared cache (bust), and
-        // the one waited for (pending, also in _sfPending). See _refetch.
-        this._refetches = new Map();
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
-            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0 };
+            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         this.fadedAt = [];
@@ -324,9 +354,6 @@ export default class SegmentAudioFeed {
         // cushion is already built when audio does start.
         this.renderReady = opts.renderReady !== false;
         this._sf = null;              // { aInitUrl, aMedia(n)->url, vNumberRe, dN }
-        this._sfFetched = new Set();  // audio numbers fetched this epoch
-        this._sfPending = new Set();  // { epoch, t, dur } of fetches still in flight
-        this._waitEnded = new Set();  // chunk keys whose wait for their predecessor the junction ended (_schedule)
         this._frontWaitSince = null;  // when this start began waiting for a cold front's predecessor
 
         this.mp = null;
@@ -443,7 +470,7 @@ export default class SegmentAudioFeed {
             lastResyncs: this._lastResyncs || [],
             ctxStates: this._ctxStates || [],
             state: this.state, epoch: this.epoch, N: this.N,
-            ring: this.ring.length, decoded: this.decoded.size,
+            ring: this.ring.length, decoded: this._bufCount(),
             scheduled: this.nodes.length,
             drift: this._medianDrift(),
             scheduledAheadSec: this.nextCtx != null ? Math.max(0, this.nextCtx - this.ctx.currentTime) : 0,
@@ -569,10 +596,8 @@ export default class SegmentAudioFeed {
         this._listeners = [];
         this._flush(0);
         try { this.feedBus.disconnect(); } catch (e) { /* already detached */ }
-        this.ring = []; this.decoded.clear(); this.inits.clear(); this.inflight.clear();
-        this._sfFetched.clear(); this._sfPending.clear(); this._waitEnded.clear();
-        this._refetches.forEach(function (rf) { if (rf.timer) clearTimeout(rf.timer); });
-        this._refetches.clear();
+        this.segs.forEach(function (sg) { if (sg.refetchTimer) clearTimeout(sg.refetchTimer); });
+        this.segs.clear(); this.ring = []; this.inits.clear(); this._decoding = 0;
         if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
     }
 
@@ -589,7 +614,7 @@ export default class SegmentAudioFeed {
             self._on(el, 'playing', function () { self._resume(); });
             self._on(el, 'seeking', function () {
                 // A seek can land anywhere, including on content whose decoded
-                // chunks were pruned and whose fetch keys are still held.
+                // chunks were pruned and which are still marked asked for.
                 self._forgetFetched();
                 // the jump is this seek's, not one to detect later (_pump)
                 self._lastPumpT = undefined;
@@ -860,8 +885,7 @@ export default class SegmentAudioFeed {
                 // read by _strike() to tell restart debris from a decoder
                 // problem; it was never assigned, so that window never applied
                 self._lastEpochBumpAt = performance.now();
-                self._sfFetched.clear();
-                self._waitEnded.clear();
+                self._forgetAsked();
             }
             self._sf = next;
         });
@@ -965,7 +989,7 @@ export default class SegmentAudioFeed {
             const wrapNeed = HORIZON_S - (elDur - elT);
             const nEnd = sf.aStart + Math.floor(wrapNeed / sf.segDur);
             // The opening segments were fetched at the start of THIS pass, so
-            // their keys are still held and the fetch below would skip them: the
+            // records are still marked asked and the fetch below would skip them: the
             // pre-roll would then do nothing on the first wrap, which is what
             // the device measured, 4.4 s of silence at the first wrap against
             // 0.8 s at the second. Release just those keys, once per run-out,
@@ -974,8 +998,10 @@ export default class SegmentAudioFeed {
             const runOutKey = this.epoch + ':runout';
             if (this._preRolledFor !== runOutKey) {
                 this._preRolledFor = runOutKey;
-                for (let n = sf.aStart; n <= nEnd; n++)
-                    this._sfFetched.delete(this.epoch + ':' + n);
+                for (let n = sf.aStart; n <= nEnd; n++) {
+                    const sg = this._askedSeg(this.epoch, n);
+                    if (sg) { sg.asked = false; this._dropIfEmpty(sg); }
+                }
             }
             for (let n = sf.aStart; n <= nEnd; n++)
                 this._sfFetch(n, sf.p0 + (n - sf.aStart) * sf.segDur, sf.segDur);
@@ -990,43 +1016,60 @@ export default class SegmentAudioFeed {
         this._sfFetch(n, r.startTime, r.duration);
     }
 
-    // FORGET WHAT WE HAVE ALREADY ASKED FOR. _sfFetched exists so a segment
+    // FORGET WHAT WE HAVE ALREADY ASKED FOR. A record's asked exists so a segment
     // that will never arrive is not requested on every sweep, but it also means
     // a segment fetched once is never fetched again. That is fine going
     // forward, and wrong the moment the clock moves back: after the loop wrap
     // the feed needs audio near zero, those chunks were pruned an hour of media
-    // ago, and the fetcher declined to ask for them because their keys were
-    // still in the set. The feed then sat in state "running" with no anchor and
+    // ago, and the fetcher declined to ask for them because they were
+    // still marked asked. The feed then sat in state "running" with no anchor and
     // no scheduled nodes, which is silence that looks healthy from outside.
     // Measured on an iPhone Xs on 2026-08-29: after the wrap, nodes 0,
     // nextT null, anchor null, and no sound for the whole second pass.
     _forgetFetched() {
-        const before = this._sfFetched.size;
-        this._sfFetched.clear();
-        // nor a predecessor wait ended before it: the junction ended it
-        // because it had reached a hole in front of the chunk on the pass
-        // before, and on a loop or a seek back the same keys come back with
-        // their predecessors on their way again, to be waited for
-        this._waitEnded.clear();
+        const before = this._forgetAsked();
         this._preRolledFor = null;   // the next run-out pre-rolls again
         if (before) console.log('SegmentAudioFeed: cleared ' + before
             + ' fetch keys after a discontinuity');
     }
 
-    _sfFetch(n, t, dur) {
-        const key = this.epoch + ':' + n;
-        const epochAtStart = this.epoch;
-        if (this._sfFetched.has(key)) return;
-        this._sfFetched.add(key);
-        if (this._sfFetched.size > 512) {           // bounded: oldest half dropped
-            const keep = Array.from(this._sfFetched).slice(-256);
-            this._sfFetched = new Set(keep);
-        }
+    // Every record is no longer asked for, and nor is a predecessor wait
+    // ended before the discontinuity: the junction ended it because it had
+    // reached a hole in front of the chunk on the pass before, and on a loop
+    // or a seek back the same records come back with their predecessors on
+    // their way again, to be waited for. Returns how many were asked for.
+    _forgetAsked() {
+        let n = 0;
         const self = this;
-        // in flight until it lands or fails: a successor that arrives first
+        this.segs.forEach(function (sg) {
+            if (sg.asked) n++;
+            sg.asked = false;
+            sg.waitEnded = false;
+            self._dropIfEmpty(sg);
+        });
+        return n;
+    }
+
+    // The record of this epoch's segment number n that has been asked for,
+    // or null.
+    _askedSeg(epoch, n) {
+        for (const sg of this.segs.values()) if (sg.asked && sg.n === n && sg.epoch === epoch) return sg;
+        return null;
+    }
+
+    _sfFetch(n, t, dur) {
+        const epochAtStart = this.epoch;
+        if (this._askedSeg(epochAtStart, n)) return;
+        const sg = this._segAt(epochAtStart, t, dur);
+        sg.n = n;
+        sg.asked = true;
+        this._boundAsked();
+        const self = this;
+        // on its way until it lands or fails: a successor that arrives first
         // waits for it rather than decoding cold (see _ensureDecoded)
-        const pending = { epoch: epochAtStart, t: t, dur: dur };
-        this._sfPending.add(pending);
+        sg.fetches++;
+        let settled = false;
+        const settle = function () { if (!settled) { settled = true; sg.fetches--; } };
         const url = this._sf.aMedia(n);
         let fromCache = false;
         fetch(url, { cache: 'no-store' }).then(function (resp) {
@@ -1034,18 +1077,19 @@ export default class SegmentAudioFeed {
             fromCache = SegmentAudioFeed._fromCache(resp);
             return resp.arrayBuffer();
         }).then(function (ab) {
-            self._sfPending.delete(pending);
+            settle();
             if (self.destroyed) return;
             // a rebase landed while this was in flight: these bytes belong to
             // the old timeline and must not enter the new epoch's ring
-            if (epochAtStart !== self.epoch) return;
+            if (epochAtStart !== self.epoch) { self._dropIfEmpty(sg); return; }
             self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                       representationId: '0', startTime: t, duration: dur,
                                       last: self._sf != null && n === self._sf.lastN,
                                       url: url, fromCache: fromCache },
                            response: ab });
         }).catch(function (err) {
-            self._sfPending.delete(pending);
+            settle();
+            if (self.destroyed) return;
             const el = self.getElement();
             const behind = el && t + (dur || 0) < el.currentTime;
             const is404 = /HTTP 404/.test(String(err && err.message || err));
@@ -1056,7 +1100,21 @@ export default class SegmentAudioFeed {
             // reached at all; it stays as the failsafe, because the bound
             // depends on the element reporting a duration.
             const past = el && isFinite(el.duration) && el.duration > 0 && t >= el.duration;
-            if (!(is404 && (behind || past))) self._sfFetched.delete(key);
+            if (!(is404 && (behind || past))) sg.asked = false;
+            self._dropIfEmpty(sg);
+        });
+    }
+
+    // At most 512 records asked for, as a long session would otherwise keep
+    // one for every segment it has played: past that, the oldest are no
+    // longer asked for, down to 256.
+    _boundAsked() {
+        let n = 0;
+        this.segs.forEach(function (sg) { if (sg.asked) n++; });
+        if (n <= 512) return;
+        const self = this;
+        this.segs.forEach(function (sg) {
+            if (n > 256 && sg.asked) { sg.asked = false; n--; self._dropIfEmpty(sg); }
         });
     }
 
@@ -1143,32 +1201,34 @@ export default class SegmentAudioFeed {
         // decode (dash.js loading it again after a seek, or the sweep asking
         // for it again) are not new bytes: they would fail the same way, so
         // the chunk keeps its state, given up or waiting for a download.
-        const rf0 = this._refetches.get(this._key(entry.epoch, entry.t));
-        if (rf0 && rf0.bad && this._sameBytes(rf0.bad, entry.bytes)) return;
-        // ordered insert; loads can complete out of order after retries
-        let i = this.ring.length;
-        while (i > 0 && this.ring[i - 1].t > entry.t + 0.001) i--;
-        // Replace an entry at the same position in the same epoch (a
-        // re-request). The match is the entry just BEFORE the insert point:
-        // the scan stops after an entry with the same start, so comparing
-        // the one after it never matched and a re-fetch went in twice.
-        const same = i > 0 && this.ring[i - 1].epoch === entry.epoch && Math.abs(this.ring[i - 1].t - entry.t) < 0.001;
-        if (same) this.ring[i - 1] = entry;
-        else this.ring.splice(i, 0, entry);
+        const had = this.segs.get(this._key(entry.epoch, entry.t));
+        if (had && had.bad && this._sameBytes(had.bad, entry.bytes)) return;
+        const sg = this._segAt(entry.epoch, entry.t, entry.dur);
+        sg.dur = entry.dur;
+        entry.seg = sg;
+        // A re-request replaces the entry it had (found by its record, so
+        // an entry of another epoch between them does not hide it);
+        // otherwise an ordered insert, as loads complete out of order.
+        let i;
+        if (sg.entry) {
+            i = this.ring.indexOf(sg.entry);
+            this.ring[i] = entry;
+        } else {
+            i = this.ring.length;
+            while (i > 0 && this.ring[i - 1].t > entry.t + 0.001) i--;
+            this.ring.splice(i, 0, entry);
+        }
+        sg.entry = entry;
         // New bytes for a chunk get a fresh try: a failure was about the
         // bytes it had before (a damaged first fetch, downloaded again by
-        // _refetch, after a seek or at a loop wrap, must not stay a hole).
-        const key = this._key(entry.epoch, entry.t);
-        this.failed.delete(key); this._noPrev.delete(key); this.retried.delete(key); this._waitEnded.delete(key);
-        // and a download of it again that is still to come is not needed
-        if (rf0 && rf0.pending) {
-            this._sfPending.delete(rf0.pending); rf0.pending = null;
-            if (rf0.timer) { clearTimeout(rf0.timer); rf0.timer = null; }
-        }
+        // _refetch, after a seek or at a loop wrap, must not stay a hole),
+        // and a download of it again that is still to come is not needed.
+        sg.alone = false; sg.faulted = false; sg.waitEnded = false;
+        this._cancelRefetch(sg);
+        this._setPhase(sg, sg.buf ? 'done' : 'due');
         // and the chunk after it may now decode warm with these bytes
-        const succ = this.ring[same ? i : i + 1];
-        if (succ && this._adjacent(entry, succ))
-            this._noPrev.delete(this._key(succ.epoch, succ.t));
+        const succ = this.ring[i + 1];
+        if (succ && this._adjacent(entry, succ)) succ.seg.alone = false;
         if (this.degraded) {
             // no pump runs to prune the ring while the sound is handed over,
             // and dash.js goes on loading for the element
@@ -1243,8 +1303,64 @@ export default class SegmentAudioFeed {
 
     _key(epoch, t) { return epoch + ':' + Math.round(t * 1000); }
 
+    // ---- segment records (see PHASES) --------------------------------------
+
+    // The record of the segment at (epoch, t), made absent if there is none.
+    _segAt(epoch, t, dur) {
+        const key = this._key(epoch, t);
+        let sg = this.segs.get(key);
+        if (!sg) {
+            sg = { key: key, epoch: epoch, t: t, dur: dur, entry: null, buf: null, phase: 'absent',
+                   decodes: 0, fetches: 0, n: null, asked: false,
+                   alone: false, faulted: false, waitEnded: false,
+                   bad: null, tries: 0, bust: false, refetchId: 0, refetchTimer: null };
+            this.segs.set(key, sg);
+        }
+        return sg;
+    }
+
+    // Moves a record to phase `to` if PHASES allows it, and refuses
+    // otherwise (see there). Staying in a phase is no change.
+    _setPhase(sg, to) {
+        if (sg.phase === to) return true;
+        if (PHASES[sg.phase].indexOf(to) < 0) {
+            this.counters.badPhase++;
+            console.error('SegmentAudioFeed: refused to move the segment at ' + sg.t.toFixed(3)
+                + ' s from ' + sg.phase + ' to ' + to);
+            return false;
+        }
+        sg.phase = to;
+        return true;
+    }
+
+    // A record that holds nothing and is asked for nothing is dropped.
+    _dropIfEmpty(sg) {
+        if (sg.entry || sg.buf || sg.decodes || sg.fetches || sg.asked) return;
+        if (this.segs.get(sg.key) === sg) this.segs.delete(sg.key);
+    }
+
+    _decodeStarted(sg) { if (sg.decodes++ === 0) this._decoding++; }
+    _decodeEnded(sg) { if (sg.decodes > 0 && --sg.decodes === 0) this._decoding--; }
+
+    // A download of the record's bytes again that is still to come is not
+    // needed: its timer is stopped and an answer to it is ignored.
+    _cancelRefetch(sg) {
+        if (sg.refetchTimer) { clearTimeout(sg.refetchTimer); sg.refetchTimer = null; }
+        sg.refetchId++;
+    }
+
+    // True while a download of the record's bytes is on its way: a fetch
+    // (_sfFetch), or a download again (_refetch) asked for.
+    _downloading(sg) { return sg.fetches > 0 || sg.phase === 'refetch'; }
+
+    _bufCount() {
+        let n = 0;
+        this.segs.forEach(function (sg) { if (sg.buf) n++; });
+        return n;
+    }
+
     _ensureDecoded(playhead) {
-        if (this.inflight.size >= 2) return;
+        if (this._decoding >= 2) return;
         // From the chunk that holds the playhead. One that ends before it
         // cannot be played from here on, and a chunk is warmed by its
         // predecessor's bytes, not by its decoded output: decoding the
@@ -1284,12 +1400,12 @@ export default class SegmentAudioFeed {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (entry.t + entry.dur <= lo || entry.t > hi) continue;
-            const key = this._key(entry.epoch, entry.t);
-            if (this._awaitingBytes(key)) { slotKept = this.anchor !== null; continue; }
-            if (slotKept && this.inflight.size >= 1) return;
-            if (this.inflight.has(key) || this.failed.has(key)) continue;
-            const prev = this._noPrev.has(key) ? null : this._contiguousPrev(i);
-            if (this.decoded.has(key)) {
+            const sg = entry.seg;
+            if (sg.phase === 'refetch') { slotKept = this.anchor !== null; continue; }
+            if (slotKept && this._decoding >= 1) return;
+            if (sg.decodes || sg.phase === 'failed') continue;
+            const prev = sg.alone ? null : this._contiguousPrev(i);
+            if (sg.buf) {
                 // A chunk decoded cold because its predecessor was missing
                 // (lost, damaged, or later than the cold deadline) is decoded
                 // again with it once it is in hand, while the scheduler has
@@ -1302,11 +1418,11 @@ export default class SegmentAudioFeed {
                 // while a start or seek would play this chunk's front: then
                 // nothing is scheduled yet and the start waits for it
                 // (_coldFrontAhead, _schedule).
-                const rec = this.decoded.get(key);
+                const rec = sg.buf;
                 if (!rec.cold || !prev || (this.nextT !== null && entry.t < this.nextT - JOIN_TOL_S)
                     || (entry.t - playhead <= this._coldDeadlineS() && !this._coldFrontAhead(rec.t, rec.discardS, playhead))) continue;
                 this._decodeChunk(entry, prev);
-                if (this.inflight.size >= 2) return;
+                if (this._decoding >= 2) return;
                 continue;
             }
             // NEVER DECODE COLD WHAT COULD BE DECODED WARM. The self-fetcher
@@ -1336,11 +1452,11 @@ export default class SegmentAudioFeed {
             // above if the predecessor lands in time. Decoding it cold at
             // once costs a second decode only then, and has it ready when
             // the wait ends.
-            if (!prev && this._predecessorPending(entry) && !this._waitEnded.has(key)
+            if (!prev && this._predecessorPending(entry) && !sg.waitEnded
                 && (entry.t - playhead > this._coldDeadlineS() || this._startNeedsFirst(entry, playhead))) continue;
-            this._waitEnded.delete(key);
+            sg.waitEnded = false;
             this._decodeChunk(entry, prev);
-            if (this.inflight.size >= 2) return;
+            if (this._decoding >= 2) return;
         }
     }
 
@@ -1360,23 +1476,15 @@ export default class SegmentAudioFeed {
             const c = this.ring[i];
             if (c.epoch !== entry.epoch) continue;
             if (!this._adjacent(c, entry)) return null;
-            return this._bytesFailed(this._key(c.epoch, c.t)) ? null : c;
+            return this._bytesFailed(c.seg) ? null : c;
         }
         return null;
     }
 
     // True while a chunk's bytes have failed to decode: given up for them
     // (_refetch, _markBad), or waiting to be downloaded again.
-    _bytesFailed(key) {
-        const rf = this._refetches.get(key);
-        return !!(rf && (rf.pending || (rf.bad && this.failed.has(key))));
-    }
-
-    // True while a chunk's bytes have failed to decode and a download of it
-    // again is asked for or on its way (_refetch).
-    _awaitingBytes(key) {
-        const rf = this._refetches.get(key);
-        return !!(rf && rf.pending);
+    _bytesFailed(sg) {
+        return sg.phase === 'refetch' || (!!sg.bad && sg.phase === 'failed');
     }
 
     // How close to playing a chunk may come before it stops waiting for its
@@ -1400,8 +1508,8 @@ export default class SegmentAudioFeed {
     _startNeedsFirst(entry, playhead) {
         if (this.anchor !== null) return false;
         const startT = playhead + START_LEAD_S + this.outputLatency;
-        for (const p of this._sfPending)
-            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S)
+        for (const p of this.segs.values())
+            if (this._downloading(p) && p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S)
                 return p.t <= startT && startT < entry.t;
         return false;
     }
@@ -1409,8 +1517,8 @@ export default class SegmentAudioFeed {
     // True while a fetch of the chunk before this one is on its way. A fetch
     // has no bytes to read yet, so it is placed by its manifest times.
     _predecessorPending(entry) {
-        for (const p of this._sfPending)
-            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S) return true;
+        for (const p of this.segs.values())
+            if (this._downloading(p) && p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S) return true;
         return false;
     }
 
@@ -1597,11 +1705,12 @@ export default class SegmentAudioFeed {
         const init = this._initFor(entry.epoch);
         if (!init) return;
         const key = this._key(entry.epoch, entry.t);
-        this.inflight.add(key);
+        const sg = entry.seg;
+        this._decodeStarted(sg);
         const self = this;
         const startedAt = performance.now();
         this._decodeCall(entry, prev, init).then(function (r) {
-            self.inflight.delete(key);
+            self._decodeEnded(sg);
             if (self.destroyed) return;
             // One that lands while the breaker is open is kept for when the
             // feed runs again. It does not close the breaker: only a probe
@@ -1613,22 +1722,21 @@ export default class SegmentAudioFeed {
             self.strikes = [];
             // and these bytes are good: a later failure of new bytes for
             // this chunk gets the whole budget of downloads again
-            const rf = self._refetches.get(key);
-            if (rf && !rf.pending && self._entryFor(key) === entry) rf.tries = 0;
-            if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) return;
+            if (sg.phase !== 'refetch' && sg.entry === entry) sg.tries = 0;
+            if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) { self._dropIfEmpty(sg); return; }
             self.counters.decodes++;
             // The WASM backend decodes without a predecessor whose bytes have
             // already failed there (prevUsed false): a cold decode, stored as
             // one. It is decoded warm again only with new bytes for the
             // predecessor: if they have arrived meanwhile (downloaded again,
             // _refetch), at once (_ensureDecoded); if not, once they do
-            // (_onFrag clears _noPrev then).
+            // (_onFrag clears alone then).
             const used = prev && !(r && r.prevUsed === false) ? prev : null;
-            if (prev && !used && self._entryFor(self._key(prev.epoch, prev.t)) === prev) self._noPrev.add(key);
+            if (prev && !used && prev.seg.entry === prev) sg.alone = true;
             self._storeDecoded(entry, used, init, r.buffer, key, r.silencedSmp || 0);
             self._pump();
         }).catch(function (err) {
-            self.inflight.delete(key);
+            self._decodeEnded(sg);
             if (self.destroyed) return;
             self.counters.decodeFails++;
             // the first few reasons, not every retry: a decode failure's cause
@@ -1646,7 +1754,7 @@ export default class SegmentAudioFeed {
             // probe nor the feed once back decodes them again.
             if (self.degraded) {
                 const own = self.decodeBackend ? ownBytes : !prev && !!(err && err.name === 'EncodingError');
-                if (own && self._entryFor(key) === entry) self._markBad(entry, key);
+                if (own && sg.entry === entry) self._markBad(entry, sg);
                 return;
             }
             // An init segment the WASM backend cannot read (err.init): no
@@ -1658,7 +1766,7 @@ export default class SegmentAudioFeed {
             // not downloaded again.)
             if (self.decodeBackend && err && err.init) {
                 self._badInit = init.bytes;   // and no probe decodes with these bytes (_probeDecode)
-                if (self._initFor(entry.epoch) !== init) self._pump(); else self._giveUp(key);
+                if (self._initFor(entry.epoch) !== init) self._pump(); else self._giveUp(sg);
                 return;
             }
             // Bytes that have since been replaced (downloaded again by
@@ -1673,8 +1781,7 @@ export default class SegmentAudioFeed {
             // failed: decoded again behind the new predecessor, they failed
             // a second time (two adjacent segments damaged once, review of
             // weak point 3; tests/player-audio, two-damaged-once-adjacent).
-            if (self._entryFor(key) !== entry
-                || (!ownBytes && prev && self._entryFor(self._key(prev.epoch, prev.t)) !== prev)) { self._pump(); return; }
+            if (sg.entry !== entry || (!ownBytes && prev && prev.seg.entry !== prev)) { self._pump(); return; }
             // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. What
             // happens next depends on what failed.
             // The predecessor, when it may be what failed: the chunk is
@@ -1688,7 +1795,7 @@ export default class SegmentAudioFeed {
             // decoded cold while its predecessor's bytes are good, since a
             // cold decode loses its front (_storeDecoded).
             if (prev && (!self.decodeBackend || (err && err.predecessor))) {
-                self._noPrev.add(key); self._pump(); return;
+                sg.alone = true; self._pump(); return;
             }
             // The chunk's own bytes: decoding them again gives the same
             // result, so they are downloaded again (_refetch). The WASM
@@ -1700,12 +1807,12 @@ export default class SegmentAudioFeed {
             // detached buffer) are not about the bytes.
             const bytesBad = self.decodeBackend ? ownBytes
                 : !!(err && err.name === 'EncodingError');
-            if (bytesBad) { self._refetch(entry, key); return; }
+            if (bytesBad) { self._refetch(entry, sg); return; }
             // The decoder itself (it would not load, build or reset in time,
             // or a decode did not finish): the bytes may be good, so they are
             // decoded once more, with the predecessor still in front.
-            if (!self.retried.has(key)) { self.retried.add(key); self._pump(); return; }
-            self._giveUp(key);
+            if (!sg.faulted) { sg.faulted = true; self._pump(); return; }
+            self._giveUp(sg);
             // The next step (the decode alone, the download, the retry, or a
             // start that was waiting for this chunk) is taken at once, not on
             // the next timer pump: three attempts half a second apart cost a
@@ -1716,9 +1823,8 @@ export default class SegmentAudioFeed {
 
     // The ring entry for a chunk key, or null.
     _entryFor(key) {
-        for (let i = 0; i < this.ring.length; i++)
-            if (this._key(this.ring[i].epoch, this.ring[i].t) === key) return this.ring[i];
-        return null;
+        const sg = this.segs.get(key);
+        return sg ? sg.entry : null;
     }
 
     // GIVE A CHUNK UP: a hole the junction steps over, and never decoded
@@ -1734,11 +1840,11 @@ export default class SegmentAudioFeed {
     // so on every pump for the guard's 10 s: about 25 failed decodes of one
     // damaged segment in the review's trace (tests/player-audio,
     // restart-guard-damaged).
-    _giveUp(key) {
-        const rf = this._refetches.get(key);
-        if (rf && rf.pending) { this._sfPending.delete(rf.pending); rf.pending = null; }
-        if (rf && rf.timer) { clearTimeout(rf.timer); rf.timer = null; }
-        this.failed.add(key);
+    // A chunk whose bytes have left the ring meanwhile has nothing left to
+    // give up, but its strike counts.
+    _giveUp(sg) {
+        this._cancelRefetch(sg);
+        if (sg.entry) this._setPhase(sg, 'failed');
         this._strike();
         this._pump();
     }
@@ -1762,7 +1868,7 @@ export default class SegmentAudioFeed {
     // given the same bytes fails the same way, so the chunk is not decoded
     // again until new bytes arrive (_ensureDecoded skips it while this is
     // pending, and _onFrag drops a copy identical to the failed one). The
-    // download is in _sfPending meanwhile, so the junction waits for it while
+    // chunk is in phase refetch meanwhile, so the junction waits for it while
     // there is time, as for any fetch (_fetchPendingAt), and the chunk after
     // it waits for it, to be decoded warm, until its own cold deadline
     // (_predecessorPending; _contiguousPrev does not offer bytes that
@@ -1786,90 +1892,85 @@ export default class SegmentAudioFeed {
     // costs the origin a download that no other viewer can share, and leaves
     // an entry in the cache that nobody will ask for again. A response that
     // did not come out of a cache is asked for again at the same URL.
-    _refetchRecord(key) {
-        let rf = this._refetches.get(key);
-        if (!rf) {
-            rf = { bad: null, tries: 0, bust: false, pending: null, timer: null };
-            this._refetches.set(key, rf);
-        }
-        return rf;
-    }
-
     // Bytes of a chunk that cannot be decoded, kept as given up without a
     // download again and without a strike: _onFrag drops the same bytes
     // when they come again, and new bytes clear it.
-    _markBad(entry, key) {
-        this._refetchRecord(key).bad = entry.bytes;
-        this.failed.add(key);
+    _markBad(entry, sg) {
+        sg.bad = entry.bytes;
+        this._setPhase(sg, 'failed');
     }
 
-    _refetch(entry, key) {
-        const rf = this._refetchRecord(key);
-        rf.bad = entry.bytes;
-        if (entry.fromCache) rf.bust = true;
+    _refetch(entry, sg) {
+        sg.bad = entry.bytes;
+        if (entry.fromCache) sg.bust = true;
         const el = this.getElement();
         const behind = el && entry.t + entry.dur <= this._masterTime(el);
-        if (!entry.url || rf.tries >= REFETCH_MAX || behind) { this._giveUp(key); return; }
-        rf.tries++;
-        const pending = { epoch: entry.epoch, t: entry.t, dur: entry.dur };
-        this._sfPending.add(pending);
-        rf.pending = pending;
+        if (!entry.url || sg.tries >= REFETCH_MAX || behind) { this._giveUp(sg); return; }
+        sg.tries++;
+        this._cancelRefetch(sg);
+        this._setPhase(sg, 'refetch');
+        const id = sg.refetchId;
         const self = this;
-        const delay = rf.tries === 1 ? 0 : REFETCH_BACKOFF_MS * Math.pow(2, rf.tries - 2);
-        rf.timer = setTimeout(function () {
-            rf.timer = null;
-            if (self.destroyed || self._refetches.get(key) !== rf || rf.pending !== pending) return;
+        const delay = sg.tries === 1 ? 0 : REFETCH_BACKOFF_MS * Math.pow(2, sg.tries - 2);
+        sg.refetchTimer = setTimeout(function () {
+            sg.refetchTimer = null;
+            if (!self._refetchCurrent(sg, id)) return;
             let url = entry.url;
-            if (rf.bust) url += (url.indexOf('?') < 0 ? '?' : '&') + 'refetch='
-                + Math.round(performance.now()).toString(36) + '-' + rf.tries;
+            if (sg.bust) url += (url.indexOf('?') < 0 ? '?' : '&') + 'refetch='
+                + Math.round(performance.now()).toString(36) + '-' + sg.tries;
             let fromCache = false;
             fetch(url, { cache: 'no-store' }).then(function (resp) {
                 if (!resp.ok) throw new Error('HTTP ' + resp.status);
                 fromCache = SegmentAudioFeed._fromCache(resp);
                 return resp.arrayBuffer();
             }).then(function (ab) {
-                self._onRefetched(entry, key, rf, pending, new Uint8Array(ab), fromCache, null);
+                self._onRefetched(entry, sg, id, new Uint8Array(ab), fromCache, null);
             }, function (e) {
-                self._onRefetched(entry, key, rf, pending, null, false, e);
+                self._onRefetched(entry, sg, id, null, false, e);
             });
         }, delay);
         this._pump();
     }
 
-    _onRefetched(entry, key, rf, pending, bytes, fromCache, err) {
-        this._sfPending.delete(pending);
-        // superseded: given up, pruned, new bytes from elsewhere, or torn down
-        if (this.destroyed || this._refetches.get(key) !== rf || rf.pending !== pending) return;
-        rf.pending = null;
-        // a timeline rebased since: these bytes belong to the old one
-        if (entry.epoch !== this.epoch) return;
+    // False once the download again numbered id has been superseded: the
+    // chunk given up, pruned, new bytes from elsewhere, another download
+    // asked for, or the feed torn down.
+    _refetchCurrent(sg, id) {
+        return !this.destroyed && this.segs.get(sg.key) === sg && sg.phase === 'refetch' && sg.refetchId === id;
+    }
+
+    _onRefetched(entry, sg, id, bytes, fromCache, err) {
+        if (!this._refetchCurrent(sg, id)) return;
+        // a timeline rebased since: these bytes belong to the old one, and
+        // the chunk is left to be decoded from the bytes it has
+        if (entry.epoch !== this.epoch) { this._setPhase(sg, sg.buf ? 'done' : 'due'); return; }
         // The sound was handed over meanwhile: new bytes are taken (a probe
         // may decode them), and the chunk stays given up otherwise, without
         // a strike or a download again, so a probe does not decode the bytes
         // that failed.
         if (this.degraded) {
-            if (!err && bytes && !this._sameBytes(rf.bad, bytes))
+            if (!err && bytes && !this._sameBytes(sg.bad, bytes))
                 this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: entry.t, duration: entry.dur,
                                           last: entry.last, url: entry.url, fromCache: fromCache },
                                response: bytes.buffer });
-            else this.failed.add(key);
+            else this._setPhase(sg, 'failed');
             return;
         }
         if (err) {
             console.warn('SegmentAudioFeed: download of a damaged segment again failed: '
                 + ((err && err.message) || err));
-            this._refetch(entry, key);
+            this._refetch(entry, sg);
             return;
         }
-        if (this._sameBytes(rf.bad, bytes)) {
+        if (this._sameBytes(sg.bad, bytes)) {
             // The same bytes: decoding them would fail the same way. A copy
             // out of a cache may be the cache's alone, so the next download
             // goes past it; a copy from the origin, or one that came past the
             // cache already, is what the origin serves, and asking again
             // would bring it once more.
-            if (fromCache && !rf.bust) { rf.bust = true; this._refetch(entry, key); return; }
-            this._giveUp(key);
+            if (fromCache && !sg.bust) { sg.bust = true; this._refetch(entry, sg); return; }
+            this._giveUp(sg);
             return;
         }
         this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
@@ -1985,8 +2086,10 @@ export default class SegmentAudioFeed {
             for (let k = 0; k < fadeSmp; k++) tmp[skip + k] *= 0.5 - 0.5 * Math.cos(Math.PI * k / fadeSmp);
             out.copyToChannel(tmp, c, 0);
         }
-        this.decoded.set(key, { t: tEff, dur: (span - preSmp) / sr, preS: preSmp / sr, buffer: out, lastUse: performance.now(),
-                                cold: cold, discardS: (skip + fadeSmp) / sr, key: key });
+        const sg = entry.seg;
+        sg.buf = { t: tEff, dur: (span - preSmp) / sr, preS: preSmp / sr, buffer: out, lastUse: performance.now(),
+                   cold: cold, discardS: (skip + fadeSmp) / sr, key: key };
+        if (sg.phase === 'due') this._setPhase(sg, 'done');
         // Only now: the page's onReady connects the feed, which pumps, and a
         // pump before the chunk is stored saw it neither decoded nor in flight
         // and decoded the first chunk a second time (a whole decode added to
@@ -2150,8 +2253,9 @@ export default class SegmentAudioFeed {
                 // rejoin only with a real cushion, never glitch straight back
                 let depth = 0;
                 const ph = el.currentTime;
-                this.decoded.forEach(function (rec) {
-                    if (rec.t + rec.dur > ph) depth += (rec.t + rec.dur) - Math.max(rec.t, ph);
+                this.segs.forEach(function (sg) {
+                    const rec = sg.buf;
+                    if (rec && rec.t + rec.dur > ph) depth += (rec.t + rec.dur) - Math.max(rec.t, ph);
                 });
                 if (depth < REJOIN_DEPTH_S) { this._ensureDecoded(ph); return; }
             }
@@ -2207,13 +2311,13 @@ export default class SegmentAudioFeed {
                 let ringMax = -Infinity;
                 for (let i = 0; i < this.ring.length; i++)
                     ringMax = Math.max(ringMax, this.ring[i].t + this.ring[i].dur);
-                for (const p of this._sfPending)
-                    if (p.epoch === this.epoch) ringMax = Math.max(ringMax, p.t + p.dur);
+                for (const p of this.segs.values())
+                    if (p.epoch === this.epoch && this._downloading(p)) ringMax = Math.max(ringMax, p.t + p.dur);
                 // more is coming: wait, unless what comes next is a chunk that
                 // has failed for good, which will never fill the gap
                 const nextFailed = this.ring.some(function (c) {
                     return c.epoch === this.epoch && Math.abs(c.t - tScan) <= JOIN_TOL_S
-                        && this.failed.has(this._key(c.epoch, c.t));
+                        && c.seg.phase === 'failed';
                 }, this);
                 if (ringMax > tScan + 0.05 && !nextFailed) return;
             }
@@ -2251,7 +2355,7 @@ export default class SegmentAudioFeed {
             const next = this._decodedNear(this.nextT);
             // a cold chunk whose warm decode is on its way waits for it while
             // there is time (see _ensureDecoded); its landing pumps again
-            if (next && next.cold && this.inflight.has(next.key) && this.nextCtx - now > COLD_DEADLINE_S) break;
+            if (next && next.cold && this._decodingKey(next.key) && this.nextCtx - now > COLD_DEADLINE_S) break;
             if (next) {
                 // A chunk that starts after the junction leaves the gap silent
                 // and is placed where it belongs. That is a cold decode that
@@ -2386,7 +2490,7 @@ export default class SegmentAudioFeed {
             // before it was late although it arrived 3 s before it played
             // (tests/player-audio, two-late-in-time).
             if (pending) {
-                this._waitEnded.add(this._key(pending.epoch, pending.t));
+                pending.seg.waitEnded = true;
                 if (slack > HOLE_WAIT_SLACK_S || retrying) break;
                 later = pending;
             } else if (inFlight !== null) {
@@ -2436,13 +2540,12 @@ export default class SegmentAudioFeed {
     _coldStartWait(chunk, playhead) {
         const rec = chunk.rec;
         if (!rec.cold || !rec.discardS || !this._coldFrontAhead(rec.t, rec.discardS, playhead)) return false;
-        if (this.failed.has(chunk.key)) return false;
-        let i = this.ring.length - 1;
-        while (i >= 0 && this._key(this.ring[i].epoch, this.ring[i].t) !== chunk.key) i--;
-        if (i < 0) return false;
-        const warmComing = this.inflight.has(chunk.key)
-            || (!this._noPrev.has(chunk.key) && this._contiguousPrev(i) !== null)
-            || this._predecessorPending(this.ring[i]);
+        const sg = this.segs.get(chunk.key);
+        if (!sg || sg.phase === 'failed' || !sg.entry) return false;
+        const i = this.ring.indexOf(sg.entry);
+        const warmComing = sg.decodes > 0
+            || (!sg.alone && this._contiguousPrev(i) !== null)
+            || this._predecessorPending(sg.entry);
         if (!warmComing) return false;
         const now = performance.now();
         if (this._frontWaitSince === null) this._frontWaitSince = now;
@@ -2457,10 +2560,17 @@ export default class SegmentAudioFeed {
 
     _decodedAt(mediaT) {
         let bestKey = null, bestRec = null;
-        this.decoded.forEach(function (rec, key) {
-            if (mediaT >= rec.t && mediaT < rec.t + rec.dur) { bestKey = key; bestRec = rec; }
+        this.segs.forEach(function (sg, key) {
+            const rec = sg.buf;
+            if (rec && mediaT >= rec.t && mediaT < rec.t + rec.dur) { bestKey = key; bestRec = rec; }
         });
         return bestKey ? { key: bestKey, rec: bestRec } : null;
+    }
+
+    // True while a decode of the chunk with this key is running.
+    _decodingKey(key) {
+        const sg = this.segs.get(key);
+        return !!(sg && sg.decodes);
     }
 
     // Matches a chunk whose START is within the join tolerance of the junction.
@@ -2468,8 +2578,9 @@ export default class SegmentAudioFeed {
     // PAST the chunk, so it can step over it; see the progress guard there.
     _decodedNear(mediaT) {
         let found = null;
-        this.decoded.forEach(function (rec) {
-            if (Math.abs(rec.t - mediaT) <= JOIN_TOL_S) found = rec;
+        this.segs.forEach(function (sg) {
+            const rec = sg.buf;
+            if (rec && Math.abs(rec.t - mediaT) <= JOIN_TOL_S) found = rec;
         });
         return found;
     }
@@ -2482,8 +2593,7 @@ export default class SegmentAudioFeed {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
-            const key = this._key(entry.epoch, entry.t);
-            if (this.decoded.has(key) || this._failedOnce(key)) continue;
+            if (entry.seg.buf || this._failedOnce(entry.seg)) continue;
             return true;
         }
         return false;
@@ -2492,16 +2602,16 @@ export default class SegmentAudioFeed {
     // A chunk that is not waiting for its first decode with its
     // predecessor: given up, waiting for new bytes, to be decoded once more
     // after a decoder fault, or to be decoded without its predecessor
-    // (_noPrev, which also holds a chunk the WASM backend decoded cold
-    // without failing; such a chunk is in decoded, which _decodePendingAt
+    // (alone, which also marks a chunk the WASM backend decoded cold
+    // without failing; such a chunk holds its sound, which _decodePendingAt
     // checks first).
-    _failedOnce(key) {
-        return this.retried.has(key) || this._noPrev.has(key) || this.failed.has(key) || this._awaitingBytes(key);
+    _failedOnce(sg) {
+        return sg.faulted || sg.alone || sg.phase === 'failed' || sg.phase === 'refetch';
     }
 
     // True when a chunk at mediaT whose first decode failed is to be decoded
-    // once more from the bytes it has: alone, after its predecessor failed
-    // (_noPrev), or again after the decoder itself failed (retried). In
+    // once more from the bytes it has: alone, after its predecessor failed,
+    // or again after the decoder itself failed (faulted). In
     // flight, or waiting for a decode slot (_ensureDecoded starts two at a
     // time, in ring order): waiting only for one already in flight let the
     // junction step over one that had not been started yet.
@@ -2509,17 +2619,16 @@ export default class SegmentAudioFeed {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
-            const key = this._key(entry.epoch, entry.t);
-            if ((this.retried.has(key) || this._noPrev.has(key)) && !this.failed.has(key)
-                && !this._awaitingBytes(key) && !this.decoded.has(key)) return true;
+            const sg = entry.seg;
+            if ((sg.faulted || sg.alone) && sg.phase !== 'failed' && sg.phase !== 'refetch' && !sg.buf) return true;
         }
         return false;
     }
 
     // True when a fetch of the current epoch that starts at mediaT is in flight.
     _fetchPendingAt(mediaT) {
-        for (const p of this._sfPending)
-            if (p.epoch === this.epoch && Math.abs(p.t - mediaT) <= JOIN_TOL_S) return true;
+        for (const p of this.segs.values())
+            if (p.epoch === this.epoch && this._downloading(p) && Math.abs(p.t - mediaT) <= JOIN_TOL_S) return true;
         return false;
     }
 
@@ -2527,8 +2636,9 @@ export default class SegmentAudioFeed {
     // starts in (fromT, toT), or null.
     _fetchPendingAfter(fromT, toT) {
         let first = null;
-        for (const p of this._sfPending)
-            if (p.epoch === this.epoch && p.t > fromT && p.t < toT && (first === null || p.t < first)) first = p.t;
+        for (const p of this.segs.values())
+            if (p.epoch === this.epoch && this._downloading(p) && p.t > fromT && p.t < toT
+                && (first === null || p.t < first)) first = p.t;
         return first;
     }
 
@@ -2544,8 +2654,8 @@ export default class SegmentAudioFeed {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (entry.epoch !== this.epoch || entry.t <= fromT || entry.t >= toT) continue;
-            const key = this._key(entry.epoch, entry.t);
-            if (this.decoded.has(key) || this.failed.has(key) || this._awaitingBytes(key)) continue;
+            const sg = entry.seg;
+            if (sg.buf || sg.phase === 'failed' || sg.phase === 'refetch') continue;
             if (!first || entry.t < first.t) first = entry;
         }
         return first;
@@ -2553,8 +2663,9 @@ export default class SegmentAudioFeed {
 
     _decodedAfter(fromT, toT) {
         let found = null;
-        this.decoded.forEach(function (rec) {
-            if (rec.t > fromT && rec.t < toT && (!found || rec.t < found.t)) found = rec;
+        this.segs.forEach(function (sg) {
+            const rec = sg.buf;
+            if (rec && rec.t > fromT && rec.t < toT && (!found || rec.t < found.t)) found = rec;
         });
         return found;
     }
@@ -3003,9 +3114,8 @@ export default class SegmentAudioFeed {
         // bytes failed stays a hole, and the junction is better where it is
         const self = this;
         const fill = this.ring.some(function (c) {
-            const k = self._key(c.epoch, c.t);
             return c.epoch === self.epoch && Math.abs(c.t - last.endT) <= JOIN_TOL_S
-                && !self.failed.has(k) && !self._awaitingBytes(k);
+                && c.seg.phase !== 'failed' && c.seg.phase !== 'refetch';
         });
         if (!fill) return;
         if (end - now <= HOLE_WAIT_SLACK_S + (this._decodedNear(last.endT) ? 0 : this._decodeCostS)) return;
@@ -3124,8 +3234,7 @@ export default class SegmentAudioFeed {
             // bytes the feed holds already, and that have not failed, are
             // not downloaded again
             const have = self._entryFor(self._key(self.epoch, g.t));
-            if (have && !self.failed.has(self._key(have.epoch, have.t)) && !self._awaitingBytes(self._key(have.epoch, have.t)))
-                return have;
+            if (have && have.seg.phase !== 'failed' && have.seg.phase !== 'refetch') return have;
             const epoch = self.epoch;
             const url = self._sf.aMedia(g.n);
             let fromCache = false;
@@ -3136,8 +3245,10 @@ export default class SegmentAudioFeed {
             }).then(function (ab) {
                 if (self.destroyed || epoch !== self.epoch) return null;
                 // the feed back would otherwise download it again (_sfEnsure)
-                self._sfFetched.add(epoch + ':' + g.n);
-                const key = self._key(epoch, g.t);
+                const sg = self._segAt(epoch, g.t, g.d);
+                sg.n = g.n;
+                sg.asked = true;
+                const key = sg.key;
                 const before = self._entryFor(key);
                 self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: g.t, duration: g.d,
@@ -3194,19 +3305,20 @@ export default class SegmentAudioFeed {
     _probeDecode(entry) {
         if (!entry) throw new Error('no new bytes to probe with');
         const key = this._key(entry.epoch, entry.t);
-        if (this.failed.has(key) || this._awaitingBytes(key)) throw new Error('the bytes at ' + entry.t.toFixed(2) + ' s have failed already');
+        const sg = entry.seg;
+        if (sg.phase === 'failed' || sg.phase === 'refetch') throw new Error('the bytes at ' + entry.t.toFixed(2) + ' s have failed already');
         const init = this._initFor(entry.epoch);
         if (!init) throw new Error('no audio init');
         if (this._initUnreadable(init)) throw new Error('the audio init cannot be read');
         const i = this.ring.indexOf(entry);
-        const prev = i >= 0 && !this._noPrev.has(key) ? this._contiguousPrev(i) : null;
+        const prev = i >= 0 && !sg.alone ? this._contiguousPrev(i) : null;
         const self = this;
         return this._probeDecodeWith(entry, key, init, prev).catch(function (err) {
-            if (!prev || self.destroyed || self._entryFor(key) !== entry
+            if (!prev || self.destroyed || sg.entry !== entry
                 || (self.decodeBackend && !(err && err.predecessor))) throw err;
             console.warn('SegmentAudioFeed: the probe failed behind its predecessor ('
                 + ((err && (err.message || err.name)) || err) + '); decoding it alone');
-            self._noPrev.add(key);
+            sg.alone = true;
             return self._probeDecodeWith(entry, key, init, null);
         });
     }
@@ -3214,16 +3326,17 @@ export default class SegmentAudioFeed {
     _probeDecodeWith(entry, key, init, prev) {
         const self = this;
         const startedAt = performance.now();
-        this.inflight.add(key);
+        const sg = entry.seg;
+        this._decodeStarted(sg);
         return this._decodeCall(entry, prev, init).then(function (r) {
-            self.inflight.delete(key);
+            self._decodeEnded(sg);
             const ab = r && r.buffer;
             const sr = (ab && ab.sampleRate) || self.ctx.sampleRate;
             if (!ab || (self.N && ab.numberOfChannels !== self.N)
                 || (!self.decodeBackend && ab.length < self._fewestDecodedSmp(prev ? [prev, entry] : [entry], sr)))
                 throw new Error('the probe decoded to ' + (ab ? ab.numberOfChannels + ' channels, ' + ab.length + ' samples' : 'nothing'));
             self._decodeCostS += 0.3 * ((performance.now() - startedAt) / 1000 - self._decodeCostS);
-            if (self.destroyed || self._entryFor(key) !== entry) return true;
+            if (self.destroyed || sg.entry !== entry) return true;
             // Kept only when decoded warm (or at the stream's start). A cold
             // one lies too close to the playhead to be decoded warm again
             // once its predecessor arrives (_coldDeadlineS), and its
@@ -3234,13 +3347,13 @@ export default class SegmentAudioFeed {
             if (used || entry.t < JOIN_TOL_S) self._storeDecoded(entry, used, init, ab, key, r.silencedSmp || 0);
             return true;
         }, function (err) {
-            self.inflight.delete(key);
+            self._decodeEnded(sg);
             // bytes that cannot be decoded are not decoded again, by a
             // probe or by the feed once back; a decoder's own fault says
             // nothing about them
             const own = self.decodeBackend ? !!(err && err.damaged && !err.predecessor)
                 : !prev && !!(err && err.name === 'EncodingError');
-            if (own && self._entryFor(key) === entry) self._markBad(entry, key);
+            if (own && sg.entry === entry) self._markBad(entry, sg);
             if (self.decodeBackend && err && err.init) self._badInit = init.bytes;
             throw err;
         });
@@ -3283,11 +3396,10 @@ export default class SegmentAudioFeed {
         this._closedAt = performance.now();
         this._probeAt = null;
         const self = this;
-        this.failed.forEach(function (k) {
-            const rf = self._refetches.get(k);
-            if (!(rf && rf.bad)) self.failed.delete(k);
+        this.segs.forEach(function (sg) {
+            if (sg.phase === 'failed' && !sg.bad) self._setPhase(sg, sg.buf ? 'done' : 'due');
+            sg.faulted = false;
         });
-        this.retried.clear();
         // the watchdog and the freeze detector count from here: the pump
         // only watched the clock for a wrap while the breaker was open
         // (_watchClock), and the element clock last seen by the rest of it
@@ -3322,8 +3434,6 @@ export default class SegmentAudioFeed {
         // encoded ring: window around the playhead; epoch-scoped so a detected
         // restart never loses the new run's bytes (dash.js fetches once)
         const lo = playhead - RING_BACK_S, hi = playhead + RING_AHEAD_S;
-        const curEpochs = {};
-        curEpochs[this.epoch] = true;
         // BOUNDED, not exempt. Entries from a previous epoch stay playable while
         // the element finishes crossing the discontinuity, but they used to be
         // exempt from age-pruning outright, and each one retains its compressed
@@ -3338,43 +3448,45 @@ export default class SegmentAudioFeed {
             if (this.ring[i].epoch === prevEpoch) staleTotal++;
         // the ring is time-ascending, so "newest" is the tail of that run
         let staleSeen = 0;
+        const self = this;
         this.ring = this.ring.filter(function (c) {
-            if (!curEpochs[c.epoch]) {
-                if (c.epoch !== prevEpoch) return false;
-                return ++staleSeen > staleTotal - STALE_KEEP;
-            }
-            return (c.t + c.dur) >= lo && c.t <= hi;
+            const keep = c.epoch !== self.epoch
+                ? c.epoch === prevEpoch && ++staleSeen > staleTotal - STALE_KEEP
+                : (c.t + c.dur) >= lo && c.t <= hi;
+            if (!keep) self._dropBytes(c.seg);
+            return keep;
         });
         // decoded chunks: behind the playhead or far ahead
-        const dead = [];
         // Keep the opening chunks while a looping clip runs out; they were
         // fetched deliberately for the wrap and pruning them here would undo
         // the pre-roll above on the very pass that needs it.
         const el2 = this.getElement();
         const keepHead = !!(el2 && el2.loop && isFinite(el2.duration) && el2.duration > 0
                             && el2.duration - playhead < HORIZON_S);
-        this.decoded.forEach(function (rec, key) {
-            if (keepHead && rec.t < HORIZON_S) return;
-            if (rec.t + rec.dur < playhead - 1 || rec.t > playhead + HORIZON_S + 10) dead.push(key);
+        this.segs.forEach(function (sg) {
+            const rec = sg.buf;
+            if (!rec || (keepHead && rec.t < HORIZON_S)) return;
+            if (rec.t + rec.dur < playhead - 1 || rec.t > playhead + HORIZON_S + 10) {
+                sg.buf = null;
+                sg.faulted = false;
+                // its bytes, if still in the ring, are to be decoded again
+                if (sg.phase === 'done') self._setPhase(sg, 'due');
+                self._dropIfEmpty(sg);
+            }
         });
-        const self = this;
-        dead.forEach(function (k) { self.decoded.delete(k); self.retried.delete(k); });
-        // a wait for a chunk that has left the ring will never be resolved,
-        // and a failure is about bytes the ring no longer holds (new bytes
-        // for a chunk still in the ring clear it in _onFrag)
-        if (this._waitEnded.size || this.failed.size || this._noPrev.size || this.retried.size
-            || this._refetches.size) {
-            const live = new Set(this.ring.map(function (c) { return self._key(c.epoch, c.t); }));
-            [this._waitEnded, this.failed, this._noPrev, this.retried].forEach(function (m) {
-                m.forEach(function (_, k) { if (!live.has(k)) m.delete(k); });
-            });
-            // and a download of a chunk no longer in the ring is not waited for
-            this._refetches.forEach(function (rf, k) {
-                if (live.has(k)) return;
-                if (rf.pending) self._sfPending.delete(rf.pending);
-                if (rf.timer) clearTimeout(rf.timer);
-                self._refetches.delete(k);
-            });
-        }
+    }
+
+    // A chunk's bytes leave the ring. What was known about them goes with
+    // them: a failure was about bytes the ring no longer holds (new bytes
+    // for a chunk still in the ring clear it in _onFrag), a wait for its
+    // predecessor will never be resolved, and a download of it again is not
+    // waited for. Its decoded sound stays until it is pruned in its turn.
+    _dropBytes(sg) {
+        sg.entry = null;
+        sg.alone = false; sg.faulted = false; sg.waitEnded = false;
+        this._cancelRefetch(sg);
+        sg.bad = null; sg.tries = 0; sg.bust = false;
+        this._setPhase(sg, 'absent');
+        this._dropIfEmpty(sg);
     }
 }
