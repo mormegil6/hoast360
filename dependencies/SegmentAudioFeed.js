@@ -1086,11 +1086,23 @@ export default class SegmentAudioFeed {
         const lo = this.anchor === null && el && !el.paused && !el.seeking
             ? playhead + this._decodeCostS : playhead;
         const hi = playhead + HORIZON_S;
+        // While a run plays, a chunk being downloaded again (_refetch) keeps
+        // a decode slot for itself: nothing further ahead takes the second
+        // one meanwhile. Otherwise its new bytes land with both slots given
+        // to chunks that play after it, and on a slow device its decode
+        // comes too late for its place (tests/player-audio,
+        // damaged-once-slow-device-playing). Not before a run starts: the
+        // start binds to whatever chunk is decoded first, and holding a slot
+        // then only put the start back, by up to 4.3 s where a decode takes
+        // 0.9 s.
+        let slotKept = false;
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (entry.t + entry.dur <= lo || entry.t > hi) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.inflight.has(key) || this.failed.has(key) || this._awaitingBytes(key)) continue;
+            if (this._awaitingBytes(key)) { slotKept = this.anchor !== null; continue; }
+            if (slotKept && this.inflight.size >= 1) return;
+            if (this.inflight.has(key) || this.failed.has(key)) continue;
             const prev = this._noPrev.has(key) ? null : this._contiguousPrev(i);
             if (this.decoded.has(key)) {
                 // A chunk decoded cold because its predecessor was missing
