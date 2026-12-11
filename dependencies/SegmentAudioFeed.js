@@ -1142,8 +1142,9 @@ export default class SegmentAudioFeed {
             // (decodeAudioData reads the whole predecessor, and a result that
             // stops short is rejected above; the WASM backend reads the
             // predecessor's last packets after a discontinuity, and throws on
-            // any packet libopus refuses), so it is tried once more alone; if
-            // that works, the predecessor was the bad one. A chunk
+            // a segment it cannot parse, a packet it cannot count, or more
+            // refused packets than it conceals), so it is tried once more
+            // alone; if that works, the predecessor was the bad one. A chunk
             // that fails alone gets one retry and is then given up for good,
             // and the junction steps over it as a hole. It used to be
             // re-decoded on every pump, and the failures of it and of its

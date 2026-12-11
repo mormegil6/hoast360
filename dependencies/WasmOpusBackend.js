@@ -17,7 +17,7 @@
 // backend once built the decoder from source.
 //
 // CONTRACT. decode(ctx, initBytes, prevBytes, curBytes, opts) resolves to
-// { buffer, headSmp, silencedSmp, work }. buffer is an AudioBuffer
+// { buffer, headSmp, silencedSmp, concealed, work }. buffer is an AudioBuffer
 // at the STREAM's rate (48 kHz), not the context's; the source nodes resample
 // on playout, and _storeDecoded reads its sampleRate. It holds every sample
 // curBytes presents, trimmed exactly as the container says (see presentWindow
@@ -27,8 +27,9 @@
 // sample may end the bitstream short of its frames; nothing else is trimmed
 // at the end unless an edit says so. silencedSmp counts the samples at the
 // front of curBytes' part that were decoded as pre-roll and replaced with
-// silence (see RFC_PREROLL_SMP). work counts the packets this call decoded,
-// pre-roll included.
+// silence (see RFC_PREROLL_SMP). concealed counts packets libopus refused and
+// that were decoded as lost (see lostPackets). work counts the packets this
+// call decoded, pre-roll included.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -295,20 +296,51 @@ function presentWindow(info) {
 // byte in either framing (RFC 6716 Appendix B), decides.
 export function opusPacketSamples(pkt) {
     if (!pkt.length) throw new Error('empty Opus packet');
-    const toc = pkt[0], config = toc >> 3, code = toc & 3;
-    // frame size in units of 2.5 ms (120 samples)
-    const unit = config < 12 ? [4, 8, 16, 24][config & 3]
-        : config < 16 ? [4, 8][config & 1]
-        : [1, 2, 4, 8][config & 3];
+    const code = pkt[0] & 3;
     let frames = code === 0 ? 1 : code === 3 ? 0 : 2;
     if (code === 3) {
         if (pkt.length < 2) throw new Error('code 3 Opus packet without a frame count');
         frames = pkt[1] & 0x3F;
         if (!frames) throw new Error('code 3 Opus packet with no frames');
     }
-    const n = frames * unit * 120;
+    const n = frames * frameSamples(pkt[0]);
     if (n > 5760) throw new Error('Opus packet longer than 120 ms');
     return n;
+}
+
+// One frame's samples at 48 kHz for a TOC byte's configuration (RFC 6716
+// section 3.1, Table 2), counted in units of 2.5 ms (120 samples).
+function frameSamples(toc) {
+    const config = toc >> 3;
+    const unit = config < 12 ? [4, 8, 16, 24][config & 3]
+        : config < 16 ? [4, 8][config & 1]
+        : [1, 2, 4, 8][config & 3];
+    return unit * 120;
+}
+
+// Packets that stand in for one that libopus refused: as many as it has
+// frames, each one frame of the same configuration with no data, so they
+// decode to exactly as many samples (RFC 6716 section 3.1). RFC 6716 section
+// 3.2.1: "The special length 0 indicates that no frame is available, either
+// because it was dropped during transmission by some intermediary or because
+// the encoder chose not to transmit it. Any Opus frame in any mode MAY have a
+// length of 0." libopus decodes such a frame with its packet loss concealment
+// (opus_decode_frame: "Payloads of 1 (2 including ToC) or 0 trigger the
+// PLC/DTX", and "don't conceal more than what the ToC says"). A code 0 packet
+// is its TOC byte followed by the frame's data (section 3.2.2), so here the
+// TOC alone. In a multistream sample every stream's packet but the last uses
+// the self-delimiting framing of RFC 6716 Appendix B, whose extra length byte
+// "immediately precedes the compressed data of the first Opus frame", so
+// those are the TOC and a length of 0. A packet whose TOC cannot be read
+// cannot be counted, and opusPacketSamples refuses it before this is reached.
+export function lostPackets(pkt, streams) {
+    const toc = pkt[0] & 0xFC;   // same configuration, code 0: one frame
+    const frames = opusPacketSamples(pkt) / frameSamples(pkt[0]);
+    const one = new Uint8Array(2 * streams - 1);
+    for (let s = 0; s < streams; s++) one[2 * s] = toc;   // the length bytes stay 0
+    const out = [];
+    for (let f = 0; f < frames; f++) out.push(one.slice());
+    return out;
 }
 
 // How many of a packet's decoded samples are presented, and from which one.
@@ -381,12 +413,17 @@ const RFC_PREROLL_SMP = 3840;
 // The predecessor's tail returned ahead of each segment, for the feed's
 // junction crossfade (XF_SMP in SegmentAudioFeed.js, which must not exceed it).
 export const HEAD_SMP = 960;
+// Refused packets concealed in one segment (see _decodePcm); more and the
+// segment is refused. A choice, not a standard's number: at this stream's
+// 20 ms packets, at most 60 ms of concealed audio in a 2 s segment.
+const MAX_CONCEALED = 3;
 
 export class WasmOpusBackend {
     constructor() {
         this._dec = null;       // one decoder, kept while segments come in order
         this._cfgKey = null;
         this._fresh = false;    // the decoder has decoded nothing since it was built or reset
+        this._frames = 0;       // packets it has been given since then (the library numbers its errors so)
         this._last = null;      // { bytes, head }: the segment the decoder state follows, and its tail
         this._info = null;      // { bytes, info }: parseInit of the last init seen
         this._queue = Promise.resolve();  // the decoder is stateful; serialize
@@ -426,7 +463,8 @@ export class WasmOpusBackend {
             const out = ctx.createBuffer(pcm.channelData.length, pcm.channelData[0].length, 48000);
             for (let c = 0; c < pcm.channelData.length; c++)
                 out.copyToChannel(pcm.channelData[c], c, 0);
-            return { buffer: out, headSmp: pcm.headSmp, silencedSmp: pcm.silencedSmp, work: pcm.work };
+            return { buffer: out, headSmp: pcm.headSmp, silencedSmp: pcm.silencedSmp,
+                     concealed: pcm.concealed, work: pcm.work };
         });
     }
 
@@ -466,7 +504,7 @@ export class WasmOpusBackend {
         // key set only after a decoder that actually came up: setting it
         // before the await could leave a matching key pointing at a freed
         // or half-built decoder that a later call would then reset()
-        this._dec = dec; this._cfgKey = key; this._fresh = true;
+        this._dec = dec; this._cfgKey = key; this._fresh = true; this._frames = 0;
         return dec;
     }
 
@@ -481,22 +519,29 @@ export class WasmOpusBackend {
             this._dec = null; this._cfgKey = null;
             throw e;
         }
-        this._fresh = true;
+        this._fresh = true; this._frames = 0;
     }
 
     // Decode packets with the decoder as it stands and keep what the
     // container presents of each (keepRange); lastIdx is the index among them
     // of the bitstream's last sample, or -1. A packet libopus refuses does not
     // make the library throw: it logs, outputs no samples for that packet and
-    // lists it in errors. Its samples would be missing and every later sample
-    // misplaced, so the call fails.
+    // lists it in errors, numbered from the decoder's start or reset. Its
+    // samples would be missing and every later sample misplaced, so the call
+    // rejects, with the refused packets' indices in err.refused for
+    // _decodePcm to conceal.
     async _run(packets, durations, times, info, win, lastIdx) {
         if (!packets.length) return null;
         this._fresh = false;
         const counts = packets.map(opusPacketSamples);
+        const first = this._frames;
+        this._frames += packets.length;
         const r = await this._dec.decodeFrames(packets);
-        if (r.errors && r.errors.length)
-            throw new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0]));
+        if (r.errors && r.errors.length) {
+            const err = new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0]));
+            err.refused = r.errors.map(function (x) { return x.frameNumber - first; });
+            throw err;
+        }
         const total = counts.reduce(function (a, x) { return a + x; }, 0);
         if (r.channelData[0].length !== total)
             throw new Error('decoded ' + r.channelData[0].length + ' samples where the packets hold ' + total);
@@ -545,7 +590,7 @@ export class WasmOpusBackend {
         await this._decoder(info.dops);
         const cur = parseSegment(toAb(curBytes), info.trexDuration);
         const lastIdx = last ? cur.packets.length - 1 : -1;
-        let head = null, work = 0;
+        let head = null, work = 0, body, concealed = 0;
         try {
             if (prevBytes && this._last && this._last.bytes === prevBytes) {
                 // in order: the decoder's state is the end of prevBytes
@@ -558,8 +603,59 @@ export class WasmOpusBackend {
                     work += p.packets; head = p.head;
                 }
             }
-            const body = await this._run(cur.packets, cur.durations, cur.times, info, win, lastIdx);
-            work += cur.packets.length;
+            try {
+                body = await this._run(cur.packets, cur.durations, cur.times, info, win, lastIdx);
+                work += cur.packets.length;
+            } catch (e) {
+                if (!e.refused) throw e;
+                // CONCEAL A FEW REFUSED PACKETS rather than give up the whole
+                // segment. libopus checks a multistream packet before it
+                // decodes any of its streams (opus_multistream_decode_native
+                // calls opus_multistream_packet_validate first), so a refused
+                // packet left the decoder as it was, but the packets after it
+                // were decoded as if it had never existed. The decoder is
+                // brought back to this segment's start the way it is after a
+                // discontinuity, and the segment decoded again with each
+                // refused packet replaced by lost frames of the same duration
+                // (lostPackets), so every sample keeps its place. More than
+                // MAX_CONCEALED refused packets means the segment is damaged
+                // throughout, and it is refused: the feed's damaged-segment
+                // path deals with it.
+                const bad = e.refused;
+                if (bad.length > MAX_CONCEALED || bad.some(function (i) { return !(i >= 0 && i < cur.packets.length); }))
+                    throw e;
+                work += cur.packets.length;
+                this._last = null;
+                await this._restart();
+                if (prevBytes) {
+                    const p = await this._preroll(prevBytes, info, win);
+                    work += p.packets;
+                }
+                const packets = [], durations = [], times = [];
+                let li = -1;
+                for (let i = 0; i < cur.packets.length; i++) {
+                    if (bad.indexOf(i) < 0) {
+                        packets.push(cur.packets[i]); durations.push(cur.durations[i]); times.push(cur.times[i]);
+                    } else {
+                        // the stand-ins take the refused packet's place in
+                        // time, one frame each; the last of them keeps what
+                        // is left of its duration, which matters only if it
+                        // is the bitstream's last sample
+                        const lost = lostPackets(cur.packets[i], info.dops.streams);
+                        const fs = frameSamples(cur.packets[i][0]) * info.timescale / 48000;
+                        const t0 = cur.times[i], d0 = cur.durations[i];
+                        lost.forEach(function (q, f) {
+                            packets.push(q);
+                            durations.push(f === lost.length - 1 && d0 != null ? d0 - f * fs : fs);
+                            times.push(t0 == null ? null : t0 + f * fs);
+                        });
+                    }
+                    if (i === lastIdx) li = packets.length - 1;
+                }
+                body = await this._run(packets, durations, times, info, win, li);
+                work += packets.length;
+                concealed = bad.length;
+            }
             // a cold start anywhere but the stream's own start (where the
             // encoder started cold too and the pre-skip covers it); a segment
             // with no tfdt cannot show it is the start
@@ -579,7 +675,7 @@ export class WasmOpusBackend {
                 bytes: curBytes,
                 head: channelData.map(function (c) { return c.slice(Math.max(0, c.length - HEAD_SMP)); }),
             };
-            return { channelData: channelData, headSmp: headLen, silencedSmp: silenced,
+            return { channelData: channelData, headSmp: headLen, silencedSmp: silenced, concealed: concealed,
                      work: { packets: work, segmentPackets: cur.packets.length } };
         } catch (e) {
             // the decoder's state is no longer that of any whole segment
