@@ -1596,7 +1596,8 @@ export default class SegmentAudioFeed {
             if (this._decodePendingAt(this.nextT)) break;
             const slack = this.nextCtx - now;
             // Its retry, once the first decode has failed, is waited for while
-            // there is time, as a fetch is below: the chain is held only as
+            // there is time, as a fetch is below, whether it has been started
+            // yet or still waits for a decode slot: the chain is held only as
             // long as the junction could wait anyway. A retry that lands in
             // time plays whole (tests/player-audio, bursts-decoder-hiccup).
             if (this._retryPendingAt(this.nextT) && slack > HOLE_WAIT_SLACK_S) break;
@@ -1694,14 +1695,17 @@ export default class SegmentAudioFeed {
         return false;
     }
 
-    // True when a chunk at mediaT whose first decode failed is being decoded
-    // again.
+    // True when a chunk at mediaT whose first decode failed is to be decoded
+    // again: its retry is in flight, or waits for a decode slot
+    // (_ensureDecoded starts two at a time, in ring order). Waiting only for
+    // a retry already in flight let the junction step over one that had not
+    // been started yet.
     _retryPendingAt(mediaT) {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
             const key = this._key(entry.epoch, entry.t);
-            if (this.retried.has(key) && this.inflight.has(key) && !this.decoded.has(key)) return true;
+            if (this.retried.has(key) && !this.failed.has(key) && !this.decoded.has(key)) return true;
         }
         return false;
     }
