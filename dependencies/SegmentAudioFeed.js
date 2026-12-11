@@ -150,15 +150,60 @@ const REFETCH_BACKOFF_MS = 500;
 // backend's own (DECODE_TIMEOUT_MS in WasmOpusBackend.js), ten times the
 // slowest device the feed is tested for. A choice, not a standard's number.
 const NATIVE_DECODE_TIMEOUT_MS = 10000;
+// THE WAY BACK FROM THE ELEMENT'S AUDIO. A feed that has handed the sound
+// over (_degrade) does not stay off: it tries one segment again (_probe)
+// PROBE_FIRST_S after the hand-over, and after every probe that fails waits
+// twice as long as before, up to PROBE_MAX_S. A probe that decodes brings the
+// feed back (_close), and the sound returns to it at its next run start
+// (_startNode). Choices, not a standard's numbers: the first probe comes
+// soon because the commonest cause, a decoder that died, is rebuilt on the
+// next call (WasmOpusBackend.js drops a decoder that failed), and the cap
+// keeps a feed that cannot decode at all (a platform without the codec, an
+// unreadable init) to one segment downloaded and decoded every half minute.
+const PROBE_FIRST_S = 2;
+const PROBE_MAX_S = 30;
+// A probe's target lies this far past the playhead, plus two decodes as this
+// device has timed them, so its decode is in hand before it plays and the
+// run that follows can start on it.
+const PROBE_LEAD_S = 1;
+// A probe that has not finished in this long has failed: the decode is
+// bounded (DECODE_TIMEOUT_MS, NATIVE_DECODE_TIMEOUT_MS) but a download is not.
+const PROBE_TIMEOUT_MS = 20000;
+// The feed has to stay back this long before a later hand-over starts the
+// probes from PROBE_FIRST_S again; within it the pace goes on from where it
+// was, so a stream that keeps failing soon after each return is not
+// probed at the first pace for ever.
+const PROBE_STABLE_S = 60;
+// The fade across which the sound passes between the feed and the page's
+// element path, both ways: the feed's sound fades out while the element's
+// fades in, over the same span of the context clock (onDegrade, onRecover).
+// Long enough to be no click when the two paths are not in time with each
+// other (the element's audio on Chromium is not, see the header), short
+// enough that two offset copies of the programme are not heard as an echo.
+// A choice, not a standard's number.
+const HANDOVER_FADE_S = 0.050;
+// The page is told of a hand-over this long before it, so that the fade it
+// schedules on the context clock is still ahead (a timer can run late on a
+// busy main thread). A choice, not a standard's number.
+const HANDOVER_LEAD_S = 0.25;
 
 export default class SegmentAudioFeed {
 
-    // opts: { context, getElement, onReady(N), onDegrade(reason) }
+    // opts: { context, getElement, onReady(N), onDegrade(reason, handover),
+    //         onRecover(handover), onStatus(status) }
+    // onDegrade: the feed hands the sound over to the page's element path.
+    // onRecover: the feed takes it back. handover is { atCtx, fadeS }: the
+    // feed's sound fades out (onDegrade) or in (onRecover) linearly from
+    // context time atCtx over fadeS seconds, and the page fades its element
+    // path the other way over the same span, so the two sum to one and the
+    // programme is neither doubled nor cut. onStatus: see _status.
     constructor(opts) {
         this.ctx = opts.context;
         this.getElement = opts.getElement;
         this.onReady = opts.onReady || function () { };
         this.onDegrade = opts.onDegrade || function () { };
+        this.onRecover = opts.onRecover || function () { };
+        this.onStatus = opts.onStatus || function () { };
 
         this.feedBus = this.ctx.createGain();
         this.feedBus.gain.value = 1;   // and it stays at one: a flush fades the run's own bus (see _flush)
@@ -188,8 +233,25 @@ export default class SegmentAudioFeed {
         this.state = 'idle';         // idle | running | paused | stalled | underrun
         this.N = 0;
         this.destroyed = false;
+        // The breaker (see PROBE_FIRST_S): 'closed' while the feed works,
+        // 'open' once it has handed the sound over and waits for its next
+        // probe, 'probing' while a probe is on its way. degraded is true
+        // while it is not closed: the feed fetches, decodes and schedules
+        // nothing then, beyond the probe.
+        this.breaker = 'closed';
         this.degraded = false;
         this.degradeReason = null;
+        this._permanent = false;      // handed over for good: no probes (forceDegrade, a manifest it cannot read)
+        this._handedOver = false;     // the page's element path has the sound (from onDegrade to onRecover)
+        this._holding = null;         // { from, timer }: the breaker is open and the sound in hand plays on until from (_degrade)
+        this._recovering = false;     // closed again, and the sound goes back to the feed at its next node
+        this._probeLevel = 0;         // failed probes since the hand-over: the wait doubles with each
+        this._probeTimer = null;
+        this._probeAt = null;         // performance.now() of the next probe
+        this._probeToken = null;      // the probe in flight; a late answer of an older one is ignored
+        this._closedAt = null;        // when a probe last brought the feed back
+        this._statusKey = null;
+        this._badInit = null;         // bytes of an audio init the WASM backend could not read
         this.connectedTo = null;
 
         this.driftSamples = [];
@@ -216,7 +278,7 @@ export default class SegmentAudioFeed {
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
-            xfades: 0, fadedJoins: 0, coldFronts: 0 };
+            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         this.fadedAt = [];
@@ -300,7 +362,47 @@ export default class SegmentAudioFeed {
         this._pump();
     }
 
-    forceDegrade(reason) { this._degrade(reason); }
+    // The page hands the sound over for good (a channel count it cannot
+    // render): no probe would change that.
+    forceDegrade(reason) { this._degrade(reason, true); }
+
+    // What the page can show about where the sound comes from:
+    //   state    'feed'        the feed plays it
+    //            'fallback'    the page's element path has it
+    //            'recovering'  a probe decoded; the element path plays on
+    //                          until the feed's next run starts
+    //            'off'         handed over for good, no probes
+    //   breaker  'closed'      the feed works
+    //            'open'        it stopped after decode failures; probeInS
+    //                          says when it tries one segment again (with
+    //                          state 'feed' the sound it had in hand still
+    //                          plays meanwhile)
+    //            'probing'     a probe is on its way
+    //   reason   why the breaker opened (null while it is closed and the
+    //            feed has the sound)
+    //   probes   probes tried since the page opened
+    // onStatus is called with it whenever state, breaker or reason changes.
+    status() {
+        let state = 'feed';
+        if (this._permanent && this._handedOver) state = 'off';
+        else if (this._handedOver) state = this.breaker === 'closed' ? 'recovering' : 'fallback';
+        return {
+            state: state,
+            breaker: this.breaker,
+            reason: state === 'feed' && this.breaker === 'closed' ? null : this.degradeReason,
+            probes: this.counters.probes,
+            probeInS: this.breaker === 'open' && this._probeAt !== null
+                ? Math.max(0, Math.round((this._probeAt - performance.now()) / 100) / 10) : null,
+        };
+    }
+
+    _emitStatus() {
+        const s = this.status();
+        const key = s.state + '|' + s.breaker + '|' + s.reason;
+        if (key === this._statusKey) return;
+        this._statusKey = key;
+        try { this.onStatus(s); } catch (e) { console.warn('SegmentAudioFeed: onStatus threw: ' + ((e && e.message) || e)); }
+    }
 
     stats() {
         const el = this.getElement();
@@ -328,6 +430,8 @@ export default class SegmentAudioFeed {
             scheduledAheadSec: this.nextCtx != null ? Math.max(0, this.nextCtx - this.ctx.currentTime) : 0,
             degraded: this.degraded,
             degradeReason: this.degradeReason,
+            breaker: this.breaker,
+            audioPath: this.status(),
             renderReady: this.renderReady,
             seams: this._seamLog || [], counters: this.counters,
             fadedAt: this.fadedAt,
@@ -439,6 +543,9 @@ export default class SegmentAudioFeed {
         if (this._rebindTimer) clearInterval(this._rebindTimer);
         if (this._seekTimer) clearTimeout(this._seekTimer);
         if (this._wakeTimer) clearTimeout(this._wakeTimer);
+        if (this._probeTimer) { clearTimeout(this._probeTimer); this._probeTimer = null; }
+        this._probeToken = null;
+        if (this._holding) { clearTimeout(this._holding.timer); this._holding = null; }
         this._listeners.forEach(function (l) { l.target.removeEventListener(l.type, l.fn, l.opts); });
         this._listeners = [];
         this._flush(0);
@@ -548,13 +655,49 @@ export default class SegmentAudioFeed {
 
     _selfFetchSetup(mediaPlayer) {
         const self = this;
+        const loaded = this._sfLoad(mediaPlayer);
+        if (!loaded) { this._sfRetry = setTimeout(function () { self._selfFetchSetup(mediaPlayer); }, 500); return; }
+        loaded.then(function () {
+            if (!self.destroyed) self._sfFetchInit();
+        }).catch(function (e) {
+            if (self.destroyed) return;
+            // While the sound is handed over, the probe reads the manifest
+            // again itself when it needs it (_probeFetch), and retrying here
+            // as well would keep a second loop of requests going.
+            if (self.degraded) return;
+            const msg = (e && e.message) || String(e);
+            // Structural manifest problems are permanent; a lost request is
+            // not. Degrading on the first network miss cost the whole session,
+            // and on Safari the element-audio path degraded TO is silent
+            // (dash.js dropped the audio set), so this must retry like every
+            // other fetch in this file does.
+            const structural = /AdaptationSet|SegmentTemplate/.test(msg);
+            self._sfFails = (self._sfFails || 0) + 1;
+            if (structural || self._sfFails > 8) {
+                self._degrade('self-fetch setup: ' + msg, structural);
+                return;
+            }
+            const backoff = Math.min(5000, 500 * Math.pow(2, self._sfFails - 1));
+            if (self._sfRetry) clearTimeout(self._sfRetry);
+            self._sfRetry = setTimeout(function () {
+                self._sfRetry = null;
+                if (!self.destroyed && self.mp) self._selfFetchSetup(self.mp);
+            }, backoff);
+        });
+    }
+
+    // Reads the manifest and takes its audio addressing (this._sf). Null when
+    // dash.js has no source yet; otherwise a promise that settles once the
+    // addressing is in place, or with the reason it is not.
+    _sfLoad(mediaPlayer) {
+        const self = this;
         let mpdUrl = null;
         try { mpdUrl = mediaPlayer.getSource(); } catch (e) { /* not ready */ }
-        if (!mpdUrl || typeof mpdUrl !== 'string') { this._sfRetry = setTimeout(function () { self._selfFetchSetup(mediaPlayer); }, 500); return; }
+        if (!mpdUrl || typeof mpdUrl !== 'string') return null;
         // dash.js hands back whatever it was given, which may be a bare path;
         // template resolution below needs an absolute base
         try { mpdUrl = new URL(mpdUrl, document.baseURI).href; } catch (e) { /* leave as-is; the fetch will say */ }
-        fetch(mpdUrl, { cache: 'no-store' }).then(function (r) {
+        return fetch(mpdUrl, { cache: 'no-store' }).then(function (r) {
             if (!r.ok) throw new Error('MPD HTTP ' + r.status);
             return r.text();
         }).then(function (xml) {
@@ -702,42 +845,16 @@ export default class SegmentAudioFeed {
                 self._deferredSince.clear();
             }
             self._sf = next;
-            self._sfFetchInit();
-        }).catch(function (e) {
-            if (self.destroyed) return;
-            const msg = (e && e.message) || String(e);
-            // Structural manifest problems are permanent; a lost request is
-            // not. Degrading on the first network miss cost the whole session,
-            // and on Safari the element-audio path degraded TO is silent
-            // (dash.js dropped the audio set), so this must retry like every
-            // other fetch in this file does.
-            const structural = /AdaptationSet|SegmentTemplate/.test(msg);
-            self._sfFails = (self._sfFails || 0) + 1;
-            if (structural || self._sfFails > 8) {
-                self._degrade('self-fetch setup: ' + msg);
-                return;
-            }
-            const backoff = Math.min(5000, 500 * Math.pow(2, self._sfFails - 1));
-            if (self._sfRetry) clearTimeout(self._sfRetry);
-            self._sfRetry = setTimeout(function () {
-                self._sfRetry = null;
-                if (!self.destroyed && self.mp) self._selfFetchSetup(self.mp);
-            }, backoff);
         });
     }
 
     _sfFetchInit() {
         const self = this;
-        fetch(this._sf.aInitUrl, { cache: 'no-store' }).then(function (r) {
-            if (!r.ok) throw new Error('audio init HTTP ' + r.status);
-            return r.arrayBuffer();
-        }).then(function (ab) {
+        this._sfLoadInit().catch(function (e) {
             if (self.destroyed) return;
-            self._sfInitFails = 0;
-            self._onFrag({ request: { mediaType: 'audio', type: 'InitializationSegment', selfFetched: true,
-                                      representationId: '0' }, response: ab });
-        }).catch(function (e) {
-            if (self.destroyed) return;
+            // while the sound is handed over, the probe fetches the init
+            // itself when it has none (_probeFetch)
+            if (self.degraded) return;
             // the init URL is permanent: a miss is transient by definition
             self._sfInitFails = (self._sfInitFails || 0) + 1;
             if (self._sfInitFails > 8) {
@@ -745,7 +862,24 @@ export default class SegmentAudioFeed {
                 return;
             }
             const backoff = Math.min(5000, 500 * Math.pow(2, self._sfInitFails - 1));
-            setTimeout(function () { if (!self.destroyed) self._sfFetchInit(); }, backoff);
+            setTimeout(function () { if (!self.destroyed && !self.degraded) self._sfFetchInit(); }, backoff);
+        });
+    }
+
+    // Fetches the audio init segment of the addressing in hand and takes it
+    // (_onFrag). A promise that settles once it is taken, or with the reason
+    // it is not.
+    _sfLoadInit() {
+        const self = this;
+        if (!this._sf) return Promise.reject(new Error('no audio addressing to fetch the init from'));
+        return fetch(this._sf.aInitUrl, { cache: 'no-store' }).then(function (r) {
+            if (!r.ok) throw new Error('audio init HTTP ' + r.status);
+            return r.arrayBuffer();
+        }).then(function (ab) {
+            if (self.destroyed) return;
+            self._sfInitFails = 0;
+            self._onFrag({ request: { mediaType: 'audio', type: 'InitializationSegment', selfFetched: true,
+                                      representationId: '0' }, response: ab });
         });
     }
 
@@ -907,7 +1041,12 @@ export default class SegmentAudioFeed {
     }
 
     _onFrag(e) {
-        if (this.destroyed || this.degraded) return;
+        // While the sound is handed over the feed still takes what reaches
+        // it: the segments dash.js loads for the element are what a probe on
+        // the Chromium route decodes, a self-fetched one is the probe's own,
+        // and a new init or edit list must not be missed. It asks for nothing
+        // more meanwhile (no self-fetch keyed to the video, no pump).
+        if (this.destroyed || this._permanent) return;
         if (!e || e.error || !e.response || !e.request) return;
         const r = e.request;
 
@@ -920,7 +1059,7 @@ export default class SegmentAudioFeed {
         // Chromium from M159) needs no shift; _applyShift decides by the
         // engine's measured behaviour.
         if (this.selfFetchAudio && (r.mediaType || '') === 'video' && r.type === 'MediaSegment') {
-            this._sfOnVideoFrag(r);
+            if (!this.degraded) this._sfOnVideoFrag(r);
             // fall through: video media frags carry nothing else the feed wants
         }
         if ((r.mediaType || '') === 'video' && r.type === 'InitializationSegment') {
@@ -1010,6 +1149,13 @@ export default class SegmentAudioFeed {
         const succ = this.ring[same ? i : i + 1];
         if (succ && succ.epoch === entry.epoch && Math.abs(succ.t - (entry.t + entry.dur)) < 0.060)
             this._noPrev.delete(this._key(succ.epoch, succ.t));
+        if (this.degraded) {
+            // no pump runs to prune the ring while the sound is handed over,
+            // and dash.js goes on loading for the element
+            const el = this.getElement();
+            if (el) this._prune(this._masterTime(el));
+            return;
+        }
         this._pump();
     }
 
@@ -1188,18 +1334,27 @@ export default class SegmentAudioFeed {
     // state: the WASM backend goes on from it when it was the last segment
     // decoded, or pre-rolls on its last packets; decodeAudioData decodes it
     // whole in front of this one. Not one whose bytes have failed to decode
-    // (given up, or waiting to be downloaded again): they would fail this
-    // decode too.
+    // (given up for them, or waiting to be downloaded again): they would
+    // fail this decode too. One given up because the decoder itself failed
+    // on it has good bytes and warms this one as well as any: a probe after
+    // a decoder fault (_probeDecode) otherwise decoded its chunk cold and
+    // lost the chunk's front (tests/player-audio, decoder-broken-long).
     _contiguousPrev(ringIndex) {
         const entry = this.ring[ringIndex];
         for (let i = ringIndex - 1; i >= 0; i--) {
             const c = this.ring[i];
             if (c.epoch !== entry.epoch) continue;
             if (Math.abs((c.t + c.dur) - entry.t) >= 0.060) return null;
-            const k = this._key(c.epoch, c.t);
-            return this.failed.has(k) || this._awaitingBytes(k) ? null : c;
+            return this._bytesFailed(this._key(c.epoch, c.t)) ? null : c;
         }
         return null;
+    }
+
+    // True while a chunk's bytes have failed to decode: given up for them
+    // (_refetch, _markBad), or waiting to be downloaded again.
+    _bytesFailed(key) {
+        const rf = this._refetches.get(key);
+        return !!(rf && (rf.pending || (rf.bad && this.failed.has(key))));
     }
 
     // True while a chunk's bytes have failed to decode and a download of it
@@ -1272,13 +1427,12 @@ export default class SegmentAudioFeed {
         }, Math.max(0, ms) + 1);
     }
 
-    _decodeChunk(entry, prev) {
-        const init = this._initFor(entry.epoch);
-        if (!init) return;
-        const key = this._key(entry.epoch, entry.t);
-        this.inflight.add(key);
+    // One decode of a chunk, behind prev when given, on whichever route this
+    // feed has. Resolves to { buffer, silencedSmp, prevUsed } (see the WASM
+    // backend's CONTRACT; prevUsed is undefined on the decodeAudioData
+    // route), rejects with the decoder's error. Every call is bounded.
+    _decodeCall(entry, prev, init) {
         const self = this;
-        const startedAt = performance.now();
         let decoded;
         if (this.decodeBackend) {
             // The WASM backend keeps one decoder across segments decoded in
@@ -1301,7 +1455,7 @@ export default class SegmentAudioFeed {
             let o = 0; parts.forEach(function (p) { buf.set(p, o); o += p.byteLength; });
             // Bounded (NATIVE_DECODE_TIMEOUT_MS). A timeout is the
             // decoder's fault, not the bytes' (it is no EncodingError), so
-            // the decode catch below decodes the chunk once more and then
+            // the catch in _decodeChunk decodes the chunk once more and then
             // gives it up. A late answer from the abandoned call is ignored.
             let timer = null;
             const bounded = Promise.race([
@@ -1332,9 +1486,22 @@ export default class SegmentAudioFeed {
                 return { buffer: ab, silencedSmp: discard };
             });
         }
-        decoded.then(function (r) {
+        return decoded;
+    }
+
+    _decodeChunk(entry, prev) {
+        const init = this._initFor(entry.epoch);
+        if (!init) return;
+        const key = this._key(entry.epoch, entry.t);
+        this.inflight.add(key);
+        const self = this;
+        const startedAt = performance.now();
+        this._decodeCall(entry, prev, init).then(function (r) {
             self.inflight.delete(key);
-            if (self.destroyed || self.degraded) return;
+            if (self.destroyed) return;
+            // One that lands while the breaker is open is kept for when the
+            // feed runs again. It does not close the breaker: only a probe
+            // does, at the probes' pace.
             // the time a decode took, queueing behind another included,
             // which is what the cold deadline has to allow for
             self._decodeCostS += 0.3 * ((performance.now() - startedAt) / 1000 - self._decodeCostS);
@@ -1369,6 +1536,15 @@ export default class SegmentAudioFeed {
             // of them: those bytes are downloaded again (_refetch below),
             // never decoded again.
             const ownBytes = !!(self.decodeBackend && err && err.damaged && !err.predecessor);
+            // A decode that was on its way when the sound was handed over:
+            // nothing more is done for it (no download, no strike), but
+            // bytes of its own that failed are remembered, so that neither a
+            // probe nor the feed once back decodes them again.
+            if (self.degraded) {
+                const own = self.decodeBackend ? ownBytes : !prev && !!(err && err.name === 'EncodingError');
+                if (own && self._entryFor(key) === entry) self._markBad(entry, key);
+                return;
+            }
             // An init segment the WASM backend cannot read (err.init): no
             // chunk decodes with it, and downloading the chunk again does
             // not change that, so the chunk is given up at once; the strikes
@@ -1377,6 +1553,7 @@ export default class SegmentAudioFeed {
             // the new one. (WasmOpusBackend.js CONTRACT says why the init is
             // not downloaded again.)
             if (self.decodeBackend && err && err.init) {
+                self._badInit = init.bytes;   // and no probe decodes with these bytes (_probeDecode)
                 if (self._initFor(entry.epoch) !== init) self._pump(); else self._giveUp(key);
                 return;
             }
@@ -1505,12 +1682,25 @@ export default class SegmentAudioFeed {
     // costs the origin a download that no other viewer can share, and leaves
     // an entry in the cache that nobody will ask for again. A response that
     // did not come out of a cache is asked for again at the same URL.
-    _refetch(entry, key) {
+    _refetchRecord(key) {
         let rf = this._refetches.get(key);
         if (!rf) {
             rf = { bad: null, tries: 0, bust: false, pending: null, timer: null };
             this._refetches.set(key, rf);
         }
+        return rf;
+    }
+
+    // Bytes of a chunk that cannot be decoded, kept as given up without a
+    // download again and without a strike: _onFrag drops the same bytes
+    // when they come again, and new bytes clear it.
+    _markBad(entry, key) {
+        this._refetchRecord(key).bad = entry.bytes;
+        this.failed.add(key);
+    }
+
+    _refetch(entry, key) {
+        const rf = this._refetchRecord(key);
         rf.bad = entry.bytes;
         if (entry.fromCache) rf.bust = true;
         const el = this.getElement();
@@ -1548,7 +1738,20 @@ export default class SegmentAudioFeed {
         if (this.destroyed || this._refetches.get(key) !== rf || rf.pending !== pending) return;
         rf.pending = null;
         // a timeline rebased since: these bytes belong to the old one
-        if (this.degraded || entry.epoch !== this.epoch) return;
+        if (entry.epoch !== this.epoch) return;
+        // The sound was handed over meanwhile: new bytes are taken (a probe
+        // may decode them), and the chunk stays given up otherwise, without
+        // a strike or a download again, so a probe does not decode the bytes
+        // that failed.
+        if (this.degraded) {
+            if (!err && bytes && !this._sameBytes(rf.bad, bytes))
+                this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
+                                          representationId: '0', startTime: entry.t, duration: entry.dur,
+                                          last: entry.last, url: entry.url, fromCache: fromCache },
+                               response: bytes.buffer });
+            else this.failed.add(key);
+            return;
+        }
         if (err) {
             console.warn('SegmentAudioFeed: download of a damaged segment again failed: '
                 + ((err && err.message) || err));
@@ -2218,7 +2421,10 @@ export default class SegmentAudioFeed {
     }
 
     _startNode(rec, offsetS, whenCtx, rampInArg) {
-        let rampIn = rampInArg;
+        // the first node after a probe brought the feed back takes the sound
+        // back from the element path, across the hand-over fade (_close)
+        let rampIn = rampInArg || this._recovering;
+        const fadeS = this._recovering ? HANDOVER_FADE_S : FADE_S;
         // A CHUNK READY AFTER ITS TIME IS ENTERED WHERE PLAYBACK HAS GOT TO.
         // Its start has passed (a decode that landed late, on a slow device or
         // behind a late segment), so it begins at the content that belongs to
@@ -2304,12 +2510,22 @@ export default class SegmentAudioFeed {
             } catch (e) { /* previous node already gone: plain fade-in remains */ }
         } else if (rampIn) {
             g.gain.setValueAtTime(0, when);
-            g.gain.linearRampToValueAtTime(1, when + FADE_S);
+            g.gain.linearRampToValueAtTime(1, when + fadeS);
         } else {
             g.gain.value = 1;
         }
         try { src.start(when, offsetS); } catch (e) { return; }
         rec.lastUse = performance.now();
+        if (this._recovering) {
+            // when is on the context's sample grid (above), and the page
+            // fades its element path out over the same span
+            this._recovering = false;
+            this._handedOver = false;
+            this.counters.recoveries++;
+            console.log('SegmentAudioFeed: the sound is back on the feed at context ' + when.toFixed(3) + ' s');
+            this.onRecover({ atCtx: when, fadeS: fadeS });
+            this._emitStatus();
+        }
         // endCtx is the LOGICAL junction end, from integer sample spans:
         //  crossfade: started preS early, plays preS+dur -> ends at when+preS+dur
         //  otherwise: offsetS already includes the skipped pre-roll, so the
@@ -2337,7 +2553,8 @@ export default class SegmentAudioFeed {
         // within 0.5 s of a segment's start, and _coldStartWait holds the
         // start for it).
         if (rec.discardS && offsetS < rec.discardS) this.counters.coldFronts++;
-        const node = { src: src, gain: g, ctxStart: when, endCtx: endCtx };
+        // endT: the media time the node's sound ends at, its chunk's end
+        const node = { src: src, gain: g, ctxStart: when, endCtx: endCtx, endT: rec.t + rec.dur };
         // junction-seam audit: the gap between the previous node's scheduled
         // end and this start, in samples at the context rate. Zero is a
         // sample-exact butt joint; anything else is audible as a tick and
@@ -2471,45 +2688,452 @@ export default class SegmentAudioFeed {
         return bus;
     }
 
-    _flush(fadeS) {
+    // atCtx: the fade starts at that context time rather than now (the hand-
+    // over, _degrade); what is scheduled plays on unchanged until then.
+    // Returns the context time the fade starts at. A flush while the breaker
+    // holds (_degrade) ends the sound the feed had in hand sooner than
+    // planned (a seek, a pause), so the hand-over comes with it.
+    _flush(fadeS, atCtx) {
         const now = this.ctx.currentTime;
+        const t0 = atCtx != null && atCtx > now ? atCtx : now;
+        const holding = this._holding;
+        if (holding) { clearTimeout(holding.timer); this._holding = null; }
         const bus = this.runBus;
         this.runBus = null;
         if (bus) {
             const p = bus.gain;
             try {
                 // this bus's gain has never moved from its initial one, so its value is exact
-                p.setValueAtTime(p.value, now);
-                if (fadeS > 0) p.linearRampToValueAtTime(0, now + fadeS);
-                else p.setValueAtTime(0, now);
+                p.setValueAtTime(p.value, t0);
+                if (fadeS > 0) p.linearRampToValueAtTime(0, t0 + fadeS);
+                else p.setValueAtTime(0, t0);
             } catch (e) { /* already detached */ }
-            setTimeout(function () { try { bus.disconnect(); } catch (e) { /* already detached */ } }, (fadeS + 0.05) * 1000);
+            setTimeout(function () { try { bus.disconnect(); } catch (e) { /* already detached */ } }, (t0 - now + fadeS + 0.05) * 1000);
         }
         const nodes = this.nodes;
         this.nodes = [];
-        const stopAt = now + fadeS + 0.002;
+        const stopAt = t0 + fadeS + 0.002;
         nodes.forEach(function (n) {
             n.src.onended = null;
             try { n.src.stop(stopAt); } catch (e) { /* already detached */ }
-            setTimeout(function () { try { n.gain.disconnect(); } catch (e) { /* already detached */ } }, (fadeS + 0.05) * 1000);
+            setTimeout(function () { try { n.gain.disconnect(); } catch (e) { /* already detached */ } }, (t0 - now + fadeS + 0.05) * 1000);
         });
         this.anchor = null;
         this.nextT = null;
         this.nextCtx = null;
         this._pendingTrim = 0;
         this._frontWaitSince = null;   // the next start waits afresh
+        // A fade asked for at the junction of the run that is gone (a hole
+        // jumped, a drift step) is not this one's: left set, it faded the
+        // second node of the next run in from silence against the first
+        // one's hard end, a 3 ms dip (tests/player-audio,
+        // chromium-outage-then-back, after the hand-back).
+        this._forceFade = false;
+        if (holding && !this.destroyed) this._handOver(t0, fadeS);
+        return t0;
     }
 
-    _degrade(reason) {
-        if (this.degraded || this.destroyed) return;
+    // OPEN THE BREAKER: the feed stops fetching, decoding and scheduling,
+    // and tries again with one segment at a time (_armProbe). permanent: it
+    // hands the sound over to the page's element path for good, with no
+    // probe (the page's own decision, or a manifest it cannot read).
+    // Before, it handed over for good every time: three segments failing in
+    // a row turned it off until the page was reloaded, and on Safari the
+    // element path it degrades to is silent (dash.js dropped the audio set
+    // there).
+    //
+    // HOLD BEFORE HANDING OVER. What is already scheduled and plays on
+    // without a gap from now is good sound, decoded before the failures,
+    // and usually seconds of it (HORIZON_S): it plays on, and the first
+    // probe comes while it does. A probe that decodes in that time closes
+    // the breaker with nothing handed over and nothing cut (_close): a
+    // decoder that failed for a few seconds costs no sound at all
+    // (tests/player-audio, decoder-broken-then-back). Only when the sound in
+    // hand runs out with the breaker still open is the sound handed over
+    // (_commit), at the end of what was scheduled: the feed's sound fades
+    // out over HANDOVER_FADE_S while the page fades its element path in
+    // over the same span (onDegrade). Before, the feed was cut at once, and
+    // up to HORIZON_S of good sound before a failed segment was lost with
+    // it (tests/player-audio, outage-permanent).
+    _degrade(reason, permanent) {
+        if (this.destroyed) return;
+        const now = this.ctx.currentTime;
+        if (permanent && !this._permanent) {
+            this._permanent = true;
+            if (this._probeTimer) { clearTimeout(this._probeTimer); this._probeTimer = null; }
+            this._probeToken = null;
+            this._probeAt = null;
+            this.detach();
+        }
+        if (this.degraded) {
+            // open already (a probe may be on its way): only a hand-over for
+            // good changes anything
+            if (permanent) {
+                this.breaker = 'open';
+                this.degradeReason = reason;
+                if (this._holding) this._commit(now);
+                this._emitStatus();
+            }
+            return;
+        }
         this.degraded = true;
+        this.breaker = 'open';
         this.degradeReason = reason;
-        console.warn('SegmentAudioFeed: degrading to element audio path (' + reason + ')');
-        this._flush(RAMP_S);
-        this.detach();
+        console.warn('SegmentAudioFeed: ' + (permanent ? 'handing the sound over to the element audio path for good'
+            : 'stopping after decode failures; the sound already scheduled plays on while a probe tries again')
+            + ' (' + reason + ')');
         clearInterval(this._pumpTimer);
-        if (this._wakeTimer) clearTimeout(this._wakeTimer);
-        this.onDegrade(reason);
+        this._pumpTimer = null;
+        if (this._wakeTimer) { clearTimeout(this._wakeTimer); this._wakeTimer = null; }
+        // A breaker that opens again soon after a probe closed it goes on at
+        // the pace the probes had reached; one that held for a while starts
+        // again from PROBE_FIRST_S.
+        const t = performance.now();
+        if (this._closedAt !== null && t - this._closedAt < PROBE_STABLE_S * 1000) this._probeLevel++;
+        else this._probeLevel = 0;
+        this._recovering = false;
+        if (this._handedOver) {
+            // the element path has had the sound since an earlier hand-over
+            // (this ends a recovery that had not started a run yet)
+            this._flush(0);
+        } else {
+            const end = permanent ? now : this._audibleEnd(now);
+            const from = Math.max(now, end - HANDOVER_FADE_S);
+            if (from - now > HANDOVER_LEAD_S) {
+                const self = this;
+                this._holding = { from: from, timer: setTimeout(function () { self._commit(from); },
+                    (from - now - HANDOVER_LEAD_S) * 1000) };
+            } else this._commit(from);
+        }
+        if (!this._permanent) this._armProbe(this._probeDelayMs());
+        this._emitStatus();
+    }
+
+    // HAND THE SOUND OVER at context time atCtx (or now, if that has
+    // passed): the feed's sound fades out from there (_flush) and the page
+    // fades its element path in over the same span (_handOver).
+    _commit(atCtx) {
+        if (this._holding) { clearTimeout(this._holding.timer); this._holding = null; }
+        if (this.destroyed || this._handedOver) return;
+        const t0 = this._flush(HANDOVER_FADE_S, atCtx);
+        this._handOver(t0, HANDOVER_FADE_S);
+    }
+
+    _handOver(atCtx, fadeS) {
+        this._handedOver = true;
+        this.counters.handovers++;
+        console.warn('SegmentAudioFeed: the sound goes to the element audio path at context '
+            + atCtx.toFixed(3) + ' s (' + this.degradeReason + ')');
+        this.onDegrade(this.degradeReason, { atCtx: atCtx, fadeS: fadeS });
+        this._emitStatus();
+    }
+
+    // A GAP IN THE SCHEDULED CHAIN THAT MAY BE FILLED NOW. While the decoder
+    // failed, chunks were given up and the junction jumped over them as a
+    // hole (_schedule), scheduling the sound after them. When a probe then
+    // shows the decoder works, those chunks are decoded again (_close), but
+    // the junction has passed them. So the chain is cut back to its first
+    // gap still ahead: what is scheduled after the gap is stopped before it
+    // plays, and the junction, which may have moved on past the gap with
+    // nothing scheduled (onto a fetch in flight), returns to the gap's
+    // start, where the
+    // scheduler goes on with the chunks decoded again, crossfaded onto the
+    // sound before the gap as at any junction. Only with time before the
+    // gap for the junction's own wait (HOLE_WAIT_SLACK_S) and, unless the
+    // chunk at the gap is decoded already, one decode as this device has
+    // timed them; otherwise the hole stays. Without this a decoder that failed for eight seconds left
+    // four seconds of silence although it worked again well before them
+    // (tests/player-audio, decoder-broken-then-back).
+    _cutChainAtGap(now) {
+        if (this.anchor === null || !this.nodes.length) return;
+        const end = this._audibleEnd(now);
+        if (end - now <= HOLE_WAIT_SLACK_S) return;
+        const keep = [], drop = [];
+        for (let i = 0; i < this.nodes.length; i++)
+            (this.nodes[i].ctxStart > end + 0.001 ? drop : keep).push(this.nodes[i]);
+        // nothing scheduled after the gap, and the junction at its start
+        if (!keep.length || (!drop.length && this.nextCtx <= end + 0.001)) return;
+        const last = keep[keep.length - 1];
+        if (last.endT === undefined) return;
+        // and only for a chunk at the gap that can be decoded now: one whose
+        // bytes failed stays a hole, and the junction is better where it is
+        const self = this;
+        const fill = this.ring.some(function (c) {
+            const k = self._key(c.epoch, c.t);
+            return c.epoch === self.epoch && Math.abs(c.t - last.endT) <= JOIN_TOL_S
+                && !self.failed.has(k) && !self._awaitingBytes(k);
+        });
+        if (!fill) return;
+        if (end - now <= HOLE_WAIT_SLACK_S + (this._decodedNear(last.endT) ? 0 : this._decodeCostS)) return;
+        drop.forEach(function (n) {
+            n.src.onended = null;
+            try { n.src.stop(); } catch (e) { /* already stopped */ }
+            try { n.gain.disconnect(); } catch (e) { /* already detached */ }
+        });
+        this.nodes = keep;
+        this.nextT = last.endT;
+        this.nextCtx = last.endCtx;
+        this._forceFade = false;
+        console.log('SegmentAudioFeed: chain cut back to its gap at media ' + last.endT.toFixed(3)
+            + ' s, to fill it with chunks decoded again');
+    }
+
+    // The context time at which the sound already scheduled runs out: the
+    // end of the nodes that play on from now without a gap between them.
+    _audibleEnd(now) {
+        let end = now;
+        for (let i = 0; i < this.nodes.length; i++) {
+            const n = this.nodes[i];
+            if (n.ctxStart > end + 0.001) break;
+            if (n.endCtx > end) end = n.endCtx;
+        }
+        return end;
+    }
+
+    _probeDelayMs() {
+        return Math.min(PROBE_MAX_S, PROBE_FIRST_S * Math.pow(2, this._probeLevel)) * 1000;
+    }
+
+    _armProbe(ms) {
+        if (this._probeTimer) clearTimeout(this._probeTimer);
+        const self = this;
+        this._probeAt = performance.now() + ms;
+        this._probeTimer = setTimeout(function () {
+            self._probeTimer = null;
+            self._probe();
+        }, Math.max(0, ms));
+    }
+
+    // THE PROBE: one segment, fetched (self-fetch) or taken from what dash.js
+    // has loaded for the element, and decoded. The segment is the one that
+    // plays PROBE_LEAD_S plus two decodes after the playhead, so it is the
+    // sound about to be needed and, if it decodes, it is in hand for the run
+    // that follows. While the picture does not move nothing is tried and the
+    // pace is kept. Only one probe is ever on its way, and none while one
+    // is due: no loop runs while the sound is handed over.
+    _probe() {
+        if (this.destroyed || this._permanent || this.breaker !== 'open') return;
+        const el = this.getElement();
+        if (!el || el.paused || el.seeking) { this._armProbe(this._probeDelayMs()); return; }
+        this.breaker = 'probing';
+        this.counters.probes++;
+        this._emitStatus();
+        const playhead = this._masterTime(el);
+        this._prune(playhead);
+        const target = playhead + PROBE_LEAD_S + 2 * this._decodeCostS;
+        const self = this;
+        const token = {};
+        this._probeToken = token;
+        let timer = null;
+        const timeout = new Promise(function (_, rej) {
+            timer = setTimeout(function () { rej(new Error('probe timed out after ' + PROBE_TIMEOUT_MS + 'ms')); }, PROBE_TIMEOUT_MS);
+        });
+        const got = this.selfFetchAudio ? this._probeFetch(target) : Promise.resolve(this._probeEntry(target));
+        Promise.race([got.then(function (entry) {
+            if (self._probeToken !== token) return null;
+            return self._probeDecode(entry);
+        }), timeout]).finally(function () { if (timer) clearTimeout(timer); })
+            .then(function (ok) { self._probeDone(token, ok, null); },
+                  function (err) { self._probeDone(token, false, err); });
+    }
+
+    // Chromium route: the ring chunk dash.js has loaded that plays at target,
+    // or the first after it, or null.
+    _probeEntry(target) {
+        let best = null;
+        for (let i = 0; i < this.ring.length; i++) {
+            const c = this.ring[i];
+            if (c.epoch !== this.epoch || c.t + c.dur <= target) continue;
+            if (!best || c.t < best.t) best = c;
+        }
+        return best;
+    }
+
+    // Self-fetch route: the segment that plays at target, downloaded and
+    // taken into the ring (_onFrag). The manifest is read again first when
+    // the addressing in hand does not reach target (a live window has moved
+    // on while the sound was handed over) or there is none, and the init is
+    // fetched when there is none. Resolves to the ring entry, or null when
+    // the bytes are the same as a copy that has already failed (_onFrag
+    // drops them).
+    _probeFetch(target) {
+        const self = this;
+        const ready = this._sf && this._sfSegAt(target) ? Promise.resolve()
+            : (this._sfLoad(this.mp) || Promise.reject(new Error('dash.js has no source')));
+        return ready.then(function () {
+            // an init that could not be read is fetched again: a copy that
+            // differs is a new start of the stream (_onFrag), and the same
+            // bytes fail the probe in _probeDecode without a decode
+            return self._initFor(self.epoch) && !self._initUnreadable(self._initFor(self.epoch)) ? null : self._sfLoadInit();
+        }).then(function () {
+            if (self._initUnreadable(self._initFor(self.epoch))) throw new Error('the audio init cannot be read');
+            const g = self._sf && self._sfSegAt(target);
+            if (!g) throw new Error('the manifest has no segment at ' + target.toFixed(2) + ' s');
+            // bytes the feed holds already, and that have not failed, are
+            // not downloaded again
+            const have = self._entryFor(self._key(self.epoch, g.t));
+            if (have && !self.failed.has(self._key(have.epoch, have.t)) && !self._awaitingBytes(self._key(have.epoch, have.t)))
+                return have;
+            const epoch = self.epoch;
+            const url = self._sf.aMedia(g.n);
+            let fromCache = false;
+            return fetch(url, { cache: 'no-store' }).then(function (resp) {
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                fromCache = SegmentAudioFeed._fromCache(resp);
+                return resp.arrayBuffer();
+            }).then(function (ab) {
+                if (self.destroyed || epoch !== self.epoch) return null;
+                // the feed back would otherwise download it again (_sfEnsure)
+                self._sfFetched.add(epoch + ':' + g.n);
+                const key = self._key(epoch, g.t);
+                const before = self._entryFor(key);
+                self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
+                                          representationId: '0', startTime: g.t, duration: g.d,
+                                          last: self._sf != null && g.n === self._sf.lastN,
+                                          url: url, fromCache: fromCache },
+                               response: ab });
+                const entry = self._entryFor(key);
+                return entry && entry !== before ? entry : null;
+            });
+        });
+    }
+
+    // The self-fetched segment that plays at media time t, as { n, t, d },
+    // or null when the addressing in hand does not reach it.
+    _sfSegAt(t) {
+        const sf = this._sf;
+        if (!sf) return null;
+        if (sf.segs && sf.segs.length) {
+            for (let i = 0; i < sf.segs.length; i++) {
+                const g = sf.segs[i];
+                if (g.t + g.d > t) return g;
+            }
+            return null;
+        }
+        if (!sf.segDur) return null;
+        const el = this.getElement();
+        const n = sf.aStart + Math.max(0, Math.floor((t - sf.p0) / sf.segDur));
+        if (el && isFinite(el.duration) && el.duration > 0
+            && n > sf.aStart + Math.max(0, Math.ceil(el.duration / sf.segDur) - 1)) return null;
+        return { n: n, t: sf.p0 + (n - sf.aStart) * sf.segDur, d: sf.segDur };
+    }
+
+    // Decodes the probe's chunk, behind its predecessor when the ring has it
+    // and its bytes have not failed. A chunk whose bytes have failed already
+    // is not decoded again: the probe has failed. What decodes warm is kept
+    // (_storeDecoded) for the run that follows. Resolves true when the chunk
+    // decodes to a buffer the scheduler can place: the stream's channel
+    // count, and at least as long as the segment less the share a pair
+    // decode on the decodeAudioData route may stop short by (see there).
+    _probeDecode(entry) {
+        if (!entry) throw new Error('no new bytes to probe with');
+        const key = this._key(entry.epoch, entry.t);
+        if (this.failed.has(key) || this._awaitingBytes(key)) throw new Error('the bytes at ' + entry.t.toFixed(2) + ' s have failed already');
+        const init = this._initFor(entry.epoch);
+        if (!init) throw new Error('no audio init');
+        if (this._initUnreadable(init)) throw new Error('the audio init cannot be read');
+        const i = this.ring.indexOf(entry);
+        const prev = i >= 0 ? this._contiguousPrev(i) : null;
+        const self = this;
+        const startedAt = performance.now();
+        this.inflight.add(key);
+        return this._decodeCall(entry, prev, init).then(function (r) {
+            self.inflight.delete(key);
+            const ab = r && r.buffer;
+            const sr = (ab && ab.sampleRate) || self.ctx.sampleRate;
+            if (!ab || (self.N && ab.numberOfChannels !== self.N)
+                || ab.length < Math.round(0.5 * entry.dur * sr))
+                throw new Error('the probe decoded to ' + (ab ? ab.numberOfChannels + ' channels, ' + ab.length + ' samples' : 'nothing'));
+            self._decodeCostS += 0.3 * ((performance.now() - startedAt) / 1000 - self._decodeCostS);
+            if (self.destroyed || self._entryFor(key) !== entry) return true;
+            // Kept only when decoded warm (or at the stream's start). A cold
+            // one lies too close to the playhead to be decoded warm again
+            // once its predecessor arrives (_coldDeadlineS), and its
+            // discarded front was then played as a gap after the hand-back
+            // (tests/player-audio, decoder-broken-long); the feed decodes it
+            // warm itself once it runs.
+            const used = prev && !(r.prevUsed === false) ? prev : null;
+            if (used || entry.t < JOIN_TOL_S) self._storeDecoded(entry, used, init, ab, key, r.silencedSmp || 0);
+            return true;
+        }, function (err) {
+            self.inflight.delete(key);
+            // bytes that cannot be decoded are not decoded again, by a
+            // probe or by the feed once back; a decoder's own fault says
+            // nothing about them
+            const own = self.decodeBackend ? !!(err && err.damaged && !err.predecessor)
+                : !prev && !!(err && err.name === 'EncodingError');
+            if (own && self._entryFor(key) === entry) self._markBad(entry, key);
+            if (self.decodeBackend && err && err.init) self._badInit = init.bytes;
+            throw err;
+        });
+    }
+
+    // True for an init whose bytes the WASM backend could not read (err.init).
+    _initUnreadable(init) {
+        return !!(this._badInit && init && this._sameBytes(init.bytes, this._badInit));
+    }
+
+    _probeDone(token, ok, err) {
+        if (this.destroyed || this._probeToken !== token) return;
+        this._probeToken = null;
+        if (this._permanent || this.breaker !== 'probing') return;
+        if (ok) { this._close(); return; }
+        console.warn('SegmentAudioFeed: probe ' + this.counters.probes + ' failed ('
+            + ((err && (err.message || err.name)) || err) + ')');
+        this.breaker = 'open';
+        this._probeLevel++;
+        this._armProbe(this._probeDelayMs());
+        this._emitStatus();
+    }
+
+    // A PROBE DECODED: the decoder works, and the feed runs again.
+    // Chunks given up while the decoder itself failed (not for bytes that
+    // cannot be decoded, which stay given up until new bytes come) get a
+    // decode again. If the breaker opened while sound was still in hand and
+    // that sound still plays (_degrade, holding), the run simply goes on
+    // from it: nothing was handed over and nothing is cut. Otherwise the
+    // sound stays on the element path until the feed's next run starts
+    // (_startNode), where it fades in over HANDOVER_FADE_S while the page
+    // fades the element path out (onRecover). That run starts as any start
+    // does, once it holds MIN_START_AHEAD_S of decoded sound, placed on the
+    // picture's clock to the sample, so the hand-back costs no gap and no
+    // doubled sound.
+    _close() {
+        this.breaker = 'closed';
+        this.degraded = false;
+        this.strikes = [];
+        this._closedAt = performance.now();
+        this._probeAt = null;
+        const self = this;
+        this.failed.forEach(function (k) {
+            const rf = self._refetches.get(k);
+            if (!(rf && rf.bad)) self.failed.delete(k);
+        });
+        this.retried.clear();
+        // the watchdog and the freeze detector count from here: no pump ran
+        // while the breaker was open, and the element clock last seen then
+        // read as frozen for that long, so the first pump took the sound
+        // still in hand for a stall and cut it (tests/player-audio,
+        // decoder-broken-then-back)
+        this.lastFragAt = performance.now();
+        this.lastElTChangedAt = performance.now();
+        if (!this._pumpTimer) this._pumpTimer = setInterval(function () { self._pump(); }, PUMP_MS);
+        console.log('SegmentAudioFeed: probe ' + this.counters.probes + ' decoded; the feed runs again');
+        if (this._holding) {
+            clearTimeout(this._holding.timer);
+            this._holding = null;
+            this._cutChainAtGap(this.ctx.currentTime);
+            this._emitStatus();
+            this._pump();
+            return;
+        }
+        this._recovering = this._handedOver;
+        this._lastPumpT = undefined;
+        this._emitStatus();
+        this._flush(0);
+        if (this.state !== 'paused') this.state = 'stalled';
+        const el = this.getElement();
+        if (el && !el.paused) this._resume();
     }
 
     _prune(playhead) {
