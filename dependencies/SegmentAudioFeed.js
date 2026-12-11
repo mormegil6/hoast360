@@ -1172,7 +1172,7 @@ export default class SegmentAudioFeed {
             // the wait ends.
             if (!prev && this._predecessorPending(entry)) {
                 const ended = this._deferredSince.get(key) === -Infinity;
-                if (!ended && entry.t - playhead > this._coldDeadlineS()) {
+                if (!ended && (entry.t - playhead > this._coldDeadlineS() || this._startNeedsFirst(entry, playhead))) {
                     if (!this._deferredSince.has(key)) this._deferredSince.set(key, performance.now());
                     continue;
                 }
@@ -1213,6 +1213,27 @@ export default class SegmentAudioFeed {
     // predecessor and is decoded cold (see COLD_DEADLINE_S).
     _coldDeadlineS() {
         return COLD_DEADLINE_S + 2 * this._decodeCostS;
+    }
+
+    // True when no run is under way and a start would begin inside this
+    // chunk's predecessor, which is on its way: the start cannot come
+    // before that lands (_schedule counts the fetches on their way), so this
+    // chunk loses nothing by waiting for it and is then decoded warm. After
+    // a hand-back the chunk a probe decoded lies about a second past the
+    // playhead, and its predecessor, the one the start plays first, is
+    // asked for only once the feed runs again; decoded cold at once, past
+    // the cold deadline, it played its cold front, 50 ms of silence
+    // (tests/player-audio, decoder-broken-long). Only the start's own
+    // chunk: a wait for any later one keeps a slow device from decoding
+    // ahead while the start is held back for other reasons
+    // (tests/player-audio, slow-decode-late, 2.2 s later).
+    _startNeedsFirst(entry, playhead) {
+        if (this.anchor !== null) return false;
+        const startT = playhead + START_LEAD_S + this.outputLatency;
+        for (const p of this._sfPending)
+            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < 0.060)
+                return p.t <= startT && startT < entry.t;
+        return false;
     }
 
     _predecessorPending(entry) {
