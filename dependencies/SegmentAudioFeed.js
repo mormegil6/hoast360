@@ -1006,10 +1006,16 @@ export default class SegmentAudioFeed {
 
     _ensureDecoded(playhead) {
         if (this.inflight.size >= 2) return;
-        const lo = playhead - 0.5, hi = playhead + HORIZON_S;
+        // From the chunk that holds the playhead. One that ends before it
+        // cannot be played from here on, and a chunk is warmed by its
+        // predecessor's bytes, not by its decoded output: decoding the
+        // predecessor of a start or seek target took a decode slot the
+        // target needed (tests/player-audio,
+        // bursts-seek-slow-predecessor-long-settle).
+        const hi = playhead + HORIZON_S;
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
-            if (entry.t + entry.dur < lo || entry.t > hi) continue;
+            if (entry.t + entry.dur <= playhead || entry.t > hi) continue;
             const key = this._key(entry.epoch, entry.t);
             if (this.inflight.has(key) || this.failed.has(key)) continue;
             const prev = this._noPrev.has(key) ? null : this._contiguousPrev(i);
