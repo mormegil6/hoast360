@@ -326,7 +326,7 @@ export default class SegmentAudioFeed {
         this._sf = null;              // { aInitUrl, aMedia(n)->url, vNumberRe, dN }
         this._sfFetched = new Set();  // audio numbers fetched this epoch
         this._sfPending = new Set();  // { epoch, t, dur } of fetches still in flight
-        this._deferredSince = new Map();  // chunk key -> when it first waited for its predecessor
+        this._waitEnded = new Set();  // chunk keys whose wait for their predecessor the junction ended (_schedule)
         this._frontWaitSince = null;  // when this start began waiting for a cold front's predecessor
 
         this.mp = null;
@@ -570,7 +570,7 @@ export default class SegmentAudioFeed {
         this._flush(0);
         try { this.feedBus.disconnect(); } catch (e) { /* already detached */ }
         this.ring = []; this.decoded.clear(); this.inits.clear(); this.inflight.clear();
-        this._sfFetched.clear(); this._sfPending.clear(); this._deferredSince.clear();
+        this._sfFetched.clear(); this._sfPending.clear(); this._waitEnded.clear();
         this._refetches.forEach(function (rf) { if (rf.timer) clearTimeout(rf.timer); });
         this._refetches.clear();
         if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
@@ -861,7 +861,7 @@ export default class SegmentAudioFeed {
                 // problem; it was never assigned, so that window never applied
                 self._lastEpochBumpAt = performance.now();
                 self._sfFetched.clear();
-                self._deferredSince.clear();
+                self._waitEnded.clear();
             }
             self._sf = next;
         });
@@ -1003,10 +1003,11 @@ export default class SegmentAudioFeed {
     _forgetFetched() {
         const before = this._sfFetched.size;
         this._sfFetched.clear();
-        // a wait started before the discontinuity must not count after it:
-        // the same keys come back on a loop or a seek back, and an old start
-        // time would let the chunk skip its wait and decode cold at once
-        this._deferredSince.clear();
+        // nor a predecessor wait ended before it: the junction ended it
+        // because it had reached a hole in front of the chunk on the pass
+        // before, and on a loop or a seek back the same keys come back with
+        // their predecessors on their way again, to be waited for
+        this._waitEnded.clear();
         this._preRolledFor = null;   // the next run-out pre-rolls again
         if (before) console.log('SegmentAudioFeed: cleared ' + before
             + ' fetch keys after a discontinuity');
@@ -1158,7 +1159,7 @@ export default class SegmentAudioFeed {
         // bytes it had before (a damaged first fetch, downloaded again by
         // _refetch, after a seek or at a loop wrap, must not stay a hole).
         const key = this._key(entry.epoch, entry.t);
-        this.failed.delete(key); this._noPrev.delete(key); this.retried.delete(key); this._deferredSince.delete(key);
+        this.failed.delete(key); this._noPrev.delete(key); this.retried.delete(key); this._waitEnded.delete(key);
         // and a download of it again that is still to come is not needed
         if (rf0 && rf0.pending) {
             this._sfPending.delete(rf0.pending); rf0.pending = null;
@@ -1335,14 +1336,9 @@ export default class SegmentAudioFeed {
             // above if the predecessor lands in time. Decoding it cold at
             // once costs a second decode only then, and has it ready when
             // the wait ends.
-            if (!prev && this._predecessorPending(entry)) {
-                const ended = this._deferredSince.get(key) === -Infinity;
-                if (!ended && (entry.t - playhead > this._coldDeadlineS() || this._startNeedsFirst(entry, playhead))) {
-                    if (!this._deferredSince.has(key)) this._deferredSince.set(key, performance.now());
-                    continue;
-                }
-            }
-            this._deferredSince.delete(key);
+            if (!prev && this._predecessorPending(entry) && !this._waitEnded.has(key)
+                && (entry.t - playhead > this._coldDeadlineS() || this._startNeedsFirst(entry, playhead))) continue;
+            this._waitEnded.delete(key);
             this._decodeChunk(entry, prev);
             if (this.inflight.size >= 2) return;
         }
@@ -2380,7 +2376,17 @@ export default class SegmentAudioFeed {
             const inFlight = this._fetchPendingAfter(this.nextT + JOIN_TOL_S, bound);
             const pending = this._undecodedAfter(this.nextT + JOIN_TOL_S,
                 inFlight !== null ? inFlight : bound);
+            // The chunk found ends its wait for its predecessor (the
+            // junction has found nothing before it to play or to wait for),
+            // so it decodes on the next pump, whether the junction then
+            // waits for it or jumps onto it.
+            // Only that one: the chunks after it keep waiting for their own
+            // predecessors until their own deadlines. Ending every wait in
+            // the range made a chunk 4 s ahead decode cold because the one
+            // before it was late although it arrived 3 s before it played
+            // (tests/player-audio, two-late-in-time).
             if (pending) {
+                this._waitEnded.add(this._key(pending.epoch, pending.t));
                 if (slack > HOLE_WAIT_SLACK_S || retrying) break;
                 later = pending;
             } else if (inFlight !== null) {
@@ -2531,12 +2537,8 @@ export default class SegmentAudioFeed {
     // up, and not one waiting for a download (_fetchPendingAfter finds that
     // one). A chunk to be decoded once more after a failure counts: jumping
     // over it lost it even when its decode alone landed in time
-    // (tests/player-audio, damaged-segment). Ends
-    // that chunk's predecessor wait, so it decodes on the next pump. Only
-    // that one: the chunks after it keep waiting for their own predecessors
-    // until their own deadlines. Ending every wait in the range made a chunk
-    // 4 s ahead decode cold because the one before it was late although it
-    // arrived 3 s before it played (tests/player-audio, two-late-in-time).
+    // (tests/player-audio, damaged-segment). A query only: the caller ends
+    // that chunk's predecessor wait (_schedule).
     _undecodedAfter(fromT, toT) {
         let first = null;
         for (let i = 0; i < this.ring.length; i++) {
@@ -2546,7 +2548,6 @@ export default class SegmentAudioFeed {
             if (this.decoded.has(key) || this.failed.has(key) || this._awaitingBytes(key)) continue;
             if (!first || entry.t < first.t) first = entry;
         }
-        if (first) this._deferredSince.set(this._key(first.epoch, first.t), -Infinity);
         return first;
     }
 
@@ -3361,10 +3362,10 @@ export default class SegmentAudioFeed {
         // a wait for a chunk that has left the ring will never be resolved,
         // and a failure is about bytes the ring no longer holds (new bytes
         // for a chunk still in the ring clear it in _onFrag)
-        if (this._deferredSince.size || this.failed.size || this._noPrev.size || this.retried.size
+        if (this._waitEnded.size || this.failed.size || this._noPrev.size || this.retried.size
             || this._refetches.size) {
             const live = new Set(this.ring.map(function (c) { return self._key(c.epoch, c.t); }));
-            [this._deferredSince, this.failed, this._noPrev, this.retried].forEach(function (m) {
+            [this._waitEnded, this.failed, this._noPrev, this.retried].forEach(function (m) {
                 m.forEach(function (_, k) { if (!live.has(k)) m.delete(k); });
             });
             // and a download of a chunk no longer in the ring is not waited for
