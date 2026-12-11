@@ -178,7 +178,7 @@ export default class SegmentAudioFeed {
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
-            xfades: 0, fadedJoins: 0 };
+            xfades: 0, fadedJoins: 0, coldFronts: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         this.fadedAt = [];
@@ -1286,7 +1286,7 @@ export default class SegmentAudioFeed {
             out.copyToChannel(tmp, c, 0);
         }
         this.decoded.set(key, { t: tEff, dur: (span - preSmp) / sr, preS: preSmp / sr, buffer: out, lastUse: performance.now(),
-                                cold: cold, key: key });
+                                cold: cold, discardS: (skip + fadeSmp) / sr, key: key });
         // Only now: the page's onReady connects the feed, which pumps, and a
         // pump before the chunk is stored saw it neither decoded nor in flight
         // and decoded the first chunk a second time (a whole decode added to
@@ -1828,6 +1828,12 @@ export default class SegmentAudioFeed {
             if (this.fadedAt.length < 16)
                 this.fadedAt.push(+(rec.t + offsetS).toFixed(3));
         }
+        // cold-start census: a cold chunk started inside the front its decode
+        // discarded, or inside the fade-in after it, plays silence where the
+        // stream has sound. That is right after a lost predecessor and wrong
+        // wherever the predecessor could have been had (_sfEnsure fetches it
+        // for a start within 0.5 s of a segment's start).
+        if (rec.discardS && offsetS < rec.discardS) this.counters.coldFronts++;
         const node = { src: src, gain: g, ctxStart: when, endCtx: endCtx };
         // junction-seam audit: the gap between the previous node's scheduled
         // end and this start, in samples at the context rate. Zero is a
