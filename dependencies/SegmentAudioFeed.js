@@ -87,6 +87,14 @@ const FREEZE_S = 0.9;        // element clock unchanged this long while running:
 // standard's number: a raised cosine this short is a declick, and costs
 // almost nothing of the converged sound after it.
 const COLD_FADE_S = 0.010;
+// How long a start or seek waits for the predecessor of a chunk whose front
+// it would otherwise play cold (_coldStartWait). A choice, not a standard's
+// number: the predecessor is asked for together with the chunk and normally
+// lands within a round trip of it, and one that has not come in a second is
+// slow or lost, so the start then takes the cold decode and its discarded
+// front rather than stay silent longer. While the picture plays the wait
+// ends sooner, once the front has gone past.
+const COLD_FRONT_WAIT_S = 1.0;
 // crossfade span at junctions, in samples: a warm decode makes the overlapped
 // content of consecutive decodes identical, so a linear fade pair sums to 1.0
 // and the join is immune to engine start()-time quantization (real Safari
@@ -209,11 +217,14 @@ export default class SegmentAudioFeed {
         this._sfFetched = new Set();  // audio numbers fetched this epoch
         this._sfPending = new Set();  // { epoch, t, dur } of fetches still in flight
         this._deferredSince = new Map();  // chunk key -> when it first waited for its predecessor
+        this._frontWaitSince = null;  // when this start began waiting for a cold front's predecessor
 
         this.mp = null;
         this._onFrag = this._onFrag.bind(this);
         this._listeners = [];
         this._seekTimer = null;
+        this._wakeTimer = null;       // one extra pump where a wait ends (_wakeIn)
+        this._wakeAt = 0;
         this._pump = this._pump.bind(this);
         this._pumpTimer = setInterval(this._pump, PUMP_MS);
         this._bindElement();
@@ -398,6 +409,7 @@ export default class SegmentAudioFeed {
         clearInterval(this._pumpTimer);
         if (this._rebindTimer) clearInterval(this._rebindTimer);
         if (this._seekTimer) clearTimeout(this._seekTimer);
+        if (this._wakeTimer) clearTimeout(this._wakeTimer);
         this._listeners.forEach(function (l) { l.target.removeEventListener(l.type, l.fn, l.opts); });
         this._listeners = [];
         this._flush(0);
@@ -711,9 +723,11 @@ export default class SegmentAudioFeed {
         if (sf.segs && sf.segs.length) {
             // real timeline: exact t and d per segment, no grid to drift off
             // From the segment that ends up to 0.5 s before the playhead: a
-            // start or seek within 0.5 s of a segment's start then has that
-            // segment's predecessor too, to decode it warm from. Further in,
-            // the front a cold decode discards (COLD_DISCARD_SMP, then
+            // start or seek within 0.5 s of a segment's start then asks for
+            // that segment's predecessor too, to decode it warm from, and
+            // the start waits for it if the segment lands first (_schedule,
+            // _coldStartWait; bounded by COLD_FRONT_WAIT_S). Further in, the
+            // front a cold decode discards (COLD_DISCARD_SMP, then
             // COLD_FADE_S) lies before the playhead and is never played.
             for (let i = 0; i < sf.segs.length; i++) {
                 const g = sf.segs[i];
@@ -1028,9 +1042,13 @@ export default class SegmentAudioFeed {
                 // again on every later pass over it, a loop or a seek back
                 // (tests/player-audio, damaged-once-loop). The warm result
                 // replaces the cold one when it lands.
+                // Close to playing there is no time left for it, except
+                // while a start or seek would play this chunk's front: then
+                // nothing is scheduled yet and the start waits for it
+                // (_coldFrontAhead, _schedule).
                 const rec = this.decoded.get(key);
                 if (!rec.cold || !prev || (this.nextT !== null && entry.t < this.nextT - JOIN_TOL_S)
-                    || entry.t - playhead <= this._coldDeadlineS()) continue;
+                    || (entry.t - playhead <= this._coldDeadlineS() && !this._coldFrontAhead(rec.t, rec.discardS, playhead))) continue;
                 this._decodeChunk(entry, prev);
                 if (this.inflight.size >= 2) return;
                 continue;
@@ -1056,6 +1074,12 @@ export default class SegmentAudioFeed {
             // 2 s late then made its successor decode cold although both were
             // in hand seconds before either played, and the cold one sat
             // 6.5 ms early (tests/player-audio, late-in-time).
+            // Past the deadline a start or seek still does not play the cold
+            // chunk's front while its predecessor may come: _schedule holds
+            // the start (_coldStartWait), and the chunk is decoded again warm
+            // above if the predecessor lands in time. Decoding it cold at
+            // once costs a second decode only then, and has it ready when
+            // the wait ends.
             if (!prev && this._predecessorPending(entry)) {
                 const ended = this._deferredSince.get(key) === -Infinity;
                 if (!ended && entry.t - playhead > this._coldDeadlineS()) {
@@ -1096,6 +1120,36 @@ export default class SegmentAudioFeed {
         for (const p of this._sfPending)
             if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < 0.060) return true;
         return false;
+    }
+
+    // True while a run is starting (no anchor: a start, a seek, a rejoin) and
+    // the start would play some of the first frontS seconds of the chunk at
+    // chunkT, the front its cold decode discarded (a decoded chunk's
+    // discardS), within COLD_DEADLINE_S of starting. The start plays
+    // from START_LEAD_S plus the output latency past the playhead
+    // (_schedule). Where the front lies wholly before that point it is never
+    // played and costs nothing. A chunk further on is reached by the running
+    // chain, which has its own deadlines for a warm decode (_ensureDecoded,
+    // and COLD_DEADLINE_S in _schedule); counting it here held every chunk
+    // ahead of a start that a slow device had not made yet, and delayed
+    // that start by 2.2 s (tests/player-audio, slow-decode-late).
+    _coldFrontAhead(chunkT, frontS, playhead) {
+        const startT = playhead + START_LEAD_S + this.outputLatency;
+        return this.anchor === null && chunkT + frontS > startT && chunkT < startT + COLD_DEADLINE_S;
+    }
+
+    // One pump after ms, between the timer's pumps. Only the earliest
+    // requested is kept.
+    _wakeIn(ms) {
+        const at = performance.now() + Math.max(0, ms);
+        if (this._wakeTimer && this._wakeAt <= at) return;
+        if (this._wakeTimer) clearTimeout(this._wakeTimer);
+        this._wakeAt = at;
+        const self = this;
+        this._wakeTimer = setTimeout(function () {
+            self._wakeTimer = null;
+            if (!self.destroyed) self._pump();
+        }, Math.max(0, ms) + 1);
     }
 
     _decodeChunk(entry, prev) {
@@ -1479,6 +1533,9 @@ export default class SegmentAudioFeed {
             if (!chunk) return; // decode in flight; bounded silence, never a fight
             // never anchor onto placeholder filters (see renderReady)
             if (!this.renderReady) { this._ensureDecoded(playhead); return; }
+            // never start inside the front a cold decode discarded while
+            // the chunk can still be had warm (_coldStartWait)
+            if (this._coldStartWait(chunk, playhead)) return;
             // wait for MIN_START_AHEAD_S of contiguous decoded content before
             // anchoring (unless the stream has nothing more to offer): Safari's
             // first seconds otherwise underrun-resync audibly while WASM and
@@ -1666,6 +1723,49 @@ export default class SegmentAudioFeed {
             this._flush(STALL_FADE_S);
             this.state = 'underrun';
         }
+    }
+
+    // A START OR SEEK ON A COLD CHUNK'S FRONT. The run would start inside the
+    // front the chunk's decode discarded (silence, then the fade-in), where
+    // the stream has sound. RFC 7845 section 4.6, written for Ogg: "When
+    // seeking within an Ogg Opus stream, an implementation SHOULD start
+    // decoding (and discarding the output) at least 3840 samples (80 ms)
+    // prior to the seek target"; here the target is the start's first
+    // sample, and the chunk's predecessor carries the samples before it. So
+    // while the chunk can still be decoded warm, the start waits: its warm
+    // decode is in flight, or its predecessor is in the ring and
+    // _ensureDecoded will start one, or the predecessor is still being
+    // fetched (a start or seek asks for both together, and they land in any
+    // order: tests/player-audio, bursts-seek-slow-predecessor).
+    // The wait ends at the earliest of: the chunk decoded warm; the
+    // picture moving on until the front lies before the start point, after
+    // which the cold decode costs the start nothing (_coldFrontAhead); and
+    // COLD_FRONT_WAIT_S after this start began to wait, whatever it waits
+    // for, so a predecessor that never comes or a decode that keeps
+    // failing cannot hold the sound back. The feed pumps at the moment the
+    // wait would end rather than at the next timer pump, up to PUMP_MS
+    // later, so a start that waits in vain sounds no later than one that
+    // took the cold decode at once.
+    _coldStartWait(chunk, playhead) {
+        const rec = chunk.rec;
+        if (!rec.cold || !rec.discardS || !this._coldFrontAhead(rec.t, rec.discardS, playhead)) return false;
+        if (this.failed.has(chunk.key)) return false;
+        let i = this.ring.length - 1;
+        while (i >= 0 && this._key(this.ring[i].epoch, this.ring[i].t) !== chunk.key) i--;
+        if (i < 0) return false;
+        const warmComing = this.inflight.has(chunk.key)
+            || (!this._noPrev.has(chunk.key) && this._contiguousPrev(i) !== null)
+            || this._predecessorPending(this.ring[i]);
+        if (!warmComing) return false;
+        const now = performance.now();
+        if (this._frontWaitSince === null) this._frontWaitSince = now;
+        const leftMs = this._frontWaitSince + COLD_FRONT_WAIT_S * 1000 - now;
+        if (leftMs <= 0) return false;
+        const el = this.getElement();
+        const passMs = el && !el.paused && !el.seeking
+            ? (rec.t + rec.discardS - (playhead + START_LEAD_S + this.outputLatency)) * 1000 : Infinity;
+        this._wakeIn(Math.min(leftMs, passMs));
+        return true;
     }
 
     _decodedAt(mediaT) {
@@ -1873,9 +1973,12 @@ export default class SegmentAudioFeed {
         }
         // cold-start census: a cold chunk started inside the front its decode
         // discarded, or inside the fade-in after it, plays silence where the
-        // stream has sound. That is right after a lost predecessor and wrong
-        // wherever the predecessor could have been had (_sfEnsure fetches it
-        // for a start within 0.5 s of a segment's start).
+        // stream has sound. That is right after a lost predecessor, and after
+        // a start or seek whose wait for the predecessor ran out
+        // (COLD_FRONT_WAIT_S); anywhere else it is wrong, since the
+        // predecessor could have been had (_sfEnsure fetches it for a start
+        // within 0.5 s of a segment's start, and _coldStartWait holds the
+        // start for it).
         if (rec.discardS && offsetS < rec.discardS) this.counters.coldFronts++;
         const node = { src: src, gain: g, ctxStart: when, endCtx: endCtx };
         // junction-seam audit: the gap between the previous node's scheduled
@@ -2037,6 +2140,7 @@ export default class SegmentAudioFeed {
         this.nextT = null;
         this.nextCtx = null;
         this._pendingTrim = 0;
+        this._frontWaitSince = null;   // the next start waits afresh
     }
 
     _degrade(reason) {
@@ -2047,6 +2151,7 @@ export default class SegmentAudioFeed {
         this._flush(RAMP_S);
         this.detach();
         clearInterval(this._pumpTimer);
+        if (this._wakeTimer) clearTimeout(this._wakeTimer);
         this.onDegrade(reason);
     }
 
