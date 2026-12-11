@@ -17,28 +17,31 @@
 // backend once built the decoder from source.
 //
 // CONTRACT. decode(ctx, initBytes, prevBytes, curBytes, opts) resolves to
-// { buffer, headSmp, silencedSmp, concealed, work }. buffer is an AudioBuffer
-// at the STREAM's rate (48 kHz), not the context's; the source nodes
-// resample on playout, and _storeDecoded reads its sampleRate. It holds
-// every sample curBytes presents, trimmed exactly as the container says
-// (see presentWindow and keepRange), preceded, when prevBytes is given, by
-// headSmp samples of the predecessor's own tail: the feed crossfades its
-// junctions over those. opts.last says curBytes is the presentation's last
-// segment, whose last sample may end the bitstream short of its frames;
-// nothing else is trimmed at the end unless an edit says so. silencedSmp
-// counts the samples at the front of curBytes' part that were decoded as
-// pre-roll and replaced with silence (see COLD_DISCARD_SMP). concealed
-// counts packets libopus refused and that were decoded as lost (see
-// lostPackets). work counts the packets this call decoded, pre-roll
-// included. A rejection whose error has damaged set failed on bytes that
-// cannot be decoded as they are (a segment that does not parse, a packet
-// whose TOC cannot be read, more refused packets than are concealed, a
-// decode shorter than the packets): with predecessor set too, on prevBytes
-// (see _preroll), otherwise on curBytes. Decoding the same bytes again
-// gives the same result, so the feed downloads them again instead. Any
-// other rejection is the decoder's own (one that would not load, build or
-// reset in time, or a decode that did not finish, see DECODE_TIMEOUT_MS),
-// and the same bytes may decode on another try.
+// { buffer, headSmp, silencedSmp, concealed, work, prevUsed }. buffer is an
+// AudioBuffer at the STREAM's rate (48 kHz), not the context's; the source
+// nodes resample on playout, and _storeDecoded reads its sampleRate. It
+// holds every sample curBytes presents, trimmed exactly as the container
+// says (see presentWindow and keepRange), preceded, when prevBytes is
+// given, by headSmp samples of the predecessor's own tail: the feed
+// crossfades its junctions over those. opts.last says curBytes is the
+// presentation's last segment, whose last sample may end the bitstream
+// short of its frames; nothing else is trimmed at the end unless an edit
+// says so. silencedSmp counts the samples at the front of curBytes' part
+// that were decoded as pre-roll and replaced with silence (see
+// COLD_DISCARD_SMP). concealed counts packets libopus refused and that were
+// decoded as lost (see lostPackets). work counts the packets this call
+// decoded, pre-roll included. prevUsed is false when prevBytes were given
+// but not decoded, because the same bytes have already failed here as
+// damaged (see _damaged): the call is then a decode without them. A
+// rejection whose error has damaged set failed on bytes that cannot be
+// decoded as they are (a segment that does not parse, a packet whose TOC
+// cannot be read, more refused packets than are concealed, a decode shorter
+// than the packets): with predecessor set too, on prevBytes (see _preroll),
+// otherwise on curBytes. Decoding the same bytes again gives the same
+// result, so the feed downloads them again instead. Any other rejection is
+// the decoder's own (one that would not load, build or reset in time, or a
+// decode that did not finish, see DECODE_TIMEOUT_MS), and the same bytes
+// may decode on another try.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -469,6 +472,15 @@ export class WasmOpusBackend {
         this._info = null;      // { bytes, info }: parseInit of the last init seen
         this._queue = Promise.resolve();  // the decoder is stateful; serialize
         this._destroyed = false;
+        // Segment bytes (the caller's Uint8Array objects) that have failed
+        // here as damaged. They are not decoded again, not even as a
+        // successor's pre-roll: the decoder would refuse them the same way,
+        // and the successor, queued behind them, would fail as well and go
+        // to the back of the queue for its decode without them (on a device
+        // whose decoder barely outpaces playback, too late to be played;
+        // tests/player-audio, damaged-slow-device). It is decoded without
+        // them at once instead, as the caller would have asked next.
+        this._damaged = new WeakSet();
     }
 
     // Never await the decoder unbounded. The vendored bundle builds `ready` as
@@ -505,7 +517,7 @@ export class WasmOpusBackend {
             for (let c = 0; c < pcm.channelData.length; c++)
                 out.copyToChannel(pcm.channelData[c], c, 0);
             return { buffer: out, headSmp: pcm.headSmp, silencedSmp: pcm.silencedSmp,
-                     concealed: pcm.concealed, work: pcm.work };
+                     concealed: pcm.concealed, work: pcm.work, prevUsed: pcm.prevUsed };
         });
     }
 
@@ -645,7 +657,8 @@ export class WasmOpusBackend {
         }
     }
 
-    async _decodePcm(initBytes, prevBytes, curBytes, last) {
+    async _decodePcm(initBytes, prevGiven, curBytes, last) {
+        const prevBytes = prevGiven && !this._damaged.has(prevGiven) ? prevGiven : null;
         if (!this._info || this._info.bytes !== initBytes)
             this._info = { bytes: initBytes, info: parseInit(toAb(initBytes)) };
         const info = this._info.info, win = presentWindow(info);
@@ -654,7 +667,7 @@ export class WasmOpusBackend {
         // still follows the segment it followed before (_last)
         let cur;
         try { cur = parseSegment(toAb(curBytes), info.trexDuration); }
-        catch (e) { throw damaged(e); }
+        catch (e) { this._damaged.add(curBytes); throw damaged(e); }
         const lastIdx = last ? cur.packets.length - 1 : -1;
         let head = null, work = 0, body, concealed = 0;
         try {
@@ -742,10 +755,11 @@ export class WasmOpusBackend {
                 head: channelData.map(function (c) { return c.slice(Math.max(0, c.length - HEAD_SMP)); }),
             };
             return { channelData: channelData, headSmp: headLen, silencedSmp: silenced, concealed: concealed,
-                     work: { packets: work, segmentPackets: cur.packets.length } };
+                     work: { packets: work, segmentPackets: cur.packets.length }, prevUsed: !!prevBytes };
         } catch (e) {
             // the decoder's state is no longer that of any whole segment
             this._last = null;
+            if (e && e.damaged) this._damaged.add(e.predecessor ? prevBytes : curBytes);
             throw e;
         }
     }

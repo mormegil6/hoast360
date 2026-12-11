@@ -1267,7 +1267,15 @@ export default class SegmentAudioFeed {
             if (rf && !rf.pending && self._entryFor(key) === entry) rf.tries = 0;
             if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) return;
             self.counters.decodes++;
-            self._storeDecoded(entry, prev, init, r.buffer, key, r.silencedSmp || 0);
+            // The WASM backend decodes without a predecessor whose bytes have
+            // already failed there (prevUsed false): a cold decode, stored as
+            // one. It is decoded warm again only with new bytes for the
+            // predecessor: if they have arrived meanwhile (downloaded again,
+            // _refetch), at once (_ensureDecoded); if not, once they do
+            // (_onFrag clears _noPrev then).
+            const used = prev && !(r && r.prevUsed === false) ? prev : null;
+            if (prev && !used && self._entryFor(self._key(prev.epoch, prev.t)) === prev) self._noPrev.add(key);
+            self._storeDecoded(entry, used, init, r.buffer, key, r.silencedSmp || 0);
             self._pump();
         }).catch(function (err) {
             self.inflight.delete(key);
