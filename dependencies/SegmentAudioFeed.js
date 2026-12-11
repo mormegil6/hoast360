@@ -379,6 +379,7 @@ export default class SegmentAudioFeed {
         this._seekTimer = null;
         this._wakeTimer = null;       // one extra pump where a wait ends (_wakeIn)
         this._wakeAt = 0;
+        this._wrapArmedAt = null;     // the element clock when the loop wrap's wake was last armed (_wrapDeadline)
         this._pump = this._pump.bind(this);
         this._pumpTimer = setInterval(this._pump, PUMP_MS);
         this._bindElement();
@@ -673,6 +674,10 @@ export default class SegmentAudioFeed {
     }
 
     _resume() {
+        // the clock moves again from here, though it may still read what it
+        // read while it waited: the loop wrap's wake is armed afresh
+        // (_wrapDeadline)
+        this._wrapArmedAt = null;
         const el = this.getElement();
         if (!el || el.paused || this.destroyed || this.degraded) return;
         // IDEMPOTENT. Both 'play' and 'playing' land here, and at startup they
@@ -2227,11 +2232,24 @@ export default class SegmentAudioFeed {
     // then (WRAP_WATCH_S after it), so the new pass is rebuilt at once.
     // Seen only at the next timer pump, up to PUMP_MS late, the start of the
     // new pass was lost (tests/player-audio, loop-wrap-between-ticks).
+    // Only while the clock moves: the wake is armed from the time left to
+    // the end, and an element that waits for data just before its end, not
+    // paused, leaves that time tiny for as long as it waits, so the wake
+    // was armed again at every pass and the pump ran at 20 to 90 Hz instead
+    // of its tick (tests/player-audio, loop-stall-before-wrap). A clock that
+    // reads what it read when the wake was last armed has not moved since;
+    // the tick and the element's events ('playing') take over until it does.
     _wrapDeadline() {
         const el = this.getElement();
-        if (!el || !el.loop || el.paused || el.seeking || !(isFinite(el.duration) && el.duration > 0)) return;
+        if (!el || !el.loop || el.paused || el.seeking || !(isFinite(el.duration) && el.duration > 0)) {
+            this._wrapArmedAt = null;
+            return;
+        }
+        const t = el.currentTime;
+        if (t === this._wrapArmedAt) return;
+        this._wrapArmedAt = t;
         const rate = el.playbackRate > 0 ? el.playbackRate : 1;
-        this._deadlineIn(Math.max(0, el.duration - el.currentTime) / rate + WRAP_WATCH_S);
+        this._deadlineIn(Math.max(0, el.duration - t) / rate + WRAP_WATCH_S);
     }
 
     _pumpOnce() {
