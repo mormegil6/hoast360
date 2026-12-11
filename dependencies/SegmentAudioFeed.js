@@ -3256,14 +3256,23 @@ export default class SegmentAudioFeed {
     // gap still ahead: what is scheduled after the gap is stopped before it
     // plays, and the junction, which may have moved on past the gap with
     // nothing scheduled (onto a fetch in flight), returns to the gap's
-    // start, where the
-    // scheduler goes on with the chunks decoded again, crossfaded onto the
-    // sound before the gap as at any junction. Only with time before the
-    // gap for the junction's own wait (HOLE_WAIT_SLACK_S) and, unless the
+    // start, where the scheduler goes on with the chunks decoded again,
+    // crossfaded onto the sound before the gap as at any junction. Only
+    // with time before the gap for the junction's own wait and, unless the
     // chunk at the gap is decoded already, one decode as this device has
-    // timed them; otherwise the hole stays. Without this a decoder that failed for eight seconds left
-    // four seconds of silence although it worked again well before them
-    // (tests/player-audio, decoder-broken-then-back).
+    // timed them; otherwise the hole stays. The margin is the junction's
+    // own (HOLE_WAIT_SLACK_S) by construction, not by choice: once cut back,
+    // the junction waits for the chunk at the gap only while more than that
+    // is in hand (_schedule), so a cut with less would be given up at once,
+    // and a larger margin leaves gaps the junction could have filled. When
+    // the decode lands later than timed, the junction gives the chunk up and
+    // goes on with the chunks after the gap, decoded already since they
+    // were scheduled: the same hole as without the cut. Without this a
+    // decoder that failed for eight seconds left four seconds of silence
+    // although it worked again well before them (tests/player-audio,
+    // decoder-broken-then-back); with the junction's margin before 40d0c90,
+    // 0.5 s wider, a decoder back 0.77 s before the gap left the same four
+    // seconds (decoder-back-just-before-gap).
     _cutChainAtGap(now) {
         if (this.anchor === null || !this.nodes.length) return;
         const end = this._audibleEnd(now);
