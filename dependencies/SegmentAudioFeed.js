@@ -1311,15 +1311,25 @@ export default class SegmentAudioFeed {
             // is the whole diagnosis and was invisible here until 2026-08-25
             if (self.counters.decodeFails <= 3)
                 console.warn('SegmentAudioFeed: decode failed:', (err && (err.message || err.name)) || err);
-            // Bytes that have since been replaced, the chunk's or the
-            // predecessor's in front of it (downloaded again by _refetch
-            // while this decode waited its turn): the failure was theirs,
-            // and the chunk gets a decode with the bytes there are now.
-            // Taken as the predecessor's failure, it would send the chunk
-            // cold although the predecessor has come good, and lose its
-            // front (_storeDecoded).
+            // The WASM backend says when the chunk's own bytes failed
+            // (err.damaged without err.predecessor), whatever was in front
+            // of them: those bytes are downloaded again (_refetch below),
+            // never decoded again.
+            const ownBytes = !!(self.decodeBackend && err && err.damaged && !err.predecessor);
+            // Bytes that have since been replaced (downloaded again by
+            // _refetch while this decode waited its turn): the chunk's own,
+            // and the failure was theirs, so the chunk gets a decode with the
+            // bytes there are now. Or the predecessor's in front of it, when
+            // the failure may have been the predecessor's (a decodeAudioData
+            // pair, which does not say which half it could not read, or
+            // err.predecessor): taken as the predecessor's failure, it would
+            // send the chunk cold although the predecessor has come good, and
+            // lose its front (_storeDecoded). Not when the chunk's own bytes
+            // failed: decoded again behind the new predecessor, they failed
+            // a second time (two adjacent segments damaged once, review of
+            // weak point 3; tests/player-audio, two-damaged-once-adjacent).
             if (self._entryFor(key) !== entry
-                || (prev && self._entryFor(self._key(prev.epoch, prev.t)) !== prev)) { self._pump(); return; }
+                || (!ownBytes && prev && self._entryFor(self._key(prev.epoch, prev.t)) !== prev)) { self._pump(); return; }
             // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. What
             // happens next depends on what failed.
             // The predecessor, when it may be what failed: the chunk is
@@ -1343,7 +1353,7 @@ export default class SegmentAudioFeed {
             // Let error be a DOMException whose name is EncodingError");
             // its other rejections (a document no longer fully active, a
             // detached buffer) are not about the bytes.
-            const bytesBad = self.decodeBackend ? !!(err && err.damaged)
+            const bytesBad = self.decodeBackend ? ownBytes
                 : !!(err && err.name === 'EncodingError');
             if (bytesBad) { self._refetch(entry, key); return; }
             // The decoder itself (it would not load, build or reset in time,

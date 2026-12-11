@@ -658,6 +658,10 @@ export class WasmOpusBackend {
     }
 
     async _decodePcm(initBytes, prevGiven, curBytes, last) {
+        // Bytes that have failed here as damaged are refused again at once,
+        // undecoded: a failsafe beside the feed, which downloads them again
+        // instead of asking (SegmentAudioFeed.js, _refetch).
+        if (this._damaged.has(curBytes)) throw damaged(new Error('these bytes have already failed to decode'));
         const prevBytes = prevGiven && !this._damaged.has(prevGiven) ? prevGiven : null;
         if (!this._info || this._info.bytes !== initBytes)
             this._info = { bytes: initBytes, info: parseInit(toAb(initBytes)) };
