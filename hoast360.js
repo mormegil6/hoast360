@@ -1239,7 +1239,12 @@ export class HOAST360 {
         // ?legacyaudio forces the old wiring for A/B measurements.
         this._xrReady = false;
         this._feedN = 0;
+        // true from the feed's onDegrade to its onRecover: the element path
+        // has the sound or is about to take it (_onFeedDegrade)
         this._feedDegraded = false;
+        // true while the element path is audible (_elementPath)
+        this._elementOn = false;
+        this._feedStatus = null;
         // All Chromium, mobile included: gate G6 (per-segment 16-ch Opus
         // pair-decode on a real phone, via ?audiofeed) passed 2026-07-21 with
         // no dropouts, and the degrade path covers weaker devices. ?legacyaudio
@@ -1475,11 +1480,17 @@ export class HOAST360 {
                     document.addEventListener(ev, function () { sawGesture = true; },
                         { capture: true, passive: true });
                 });
+                // While the element path has the sound (_elementPath), the
+                // pin holds the element at the viewer's mute instead, so the
+                // pin and the reroutes below stay in place across a hand-over
+                // and the feed's way back finds them as they were.
                 let pin = function () {
                     try {
                         let el = scope2.videoPlayer.tech({ IWillNotUseThisInPlugins: true }).el();
                         if (!el) return;
-                        if (keepAliveEnabled && sawGesture && elementCarriesSilence()) {
+                        if (scope2._elementOn) {
+                            if (el.muted !== !!scope2._uiMuted) el.muted = !!scope2._uiMuted;
+                        } else if (keepAliveEnabled && sawGesture && elementCarriesSilence()) {
                             if (el.muted) el.muted = false;
                         } else if (!el.muted) el.muted = true;
                     } catch (e) { /* tech not ready yet */ }
@@ -1816,6 +1827,10 @@ export class HOAST360 {
         // the number 0 then), and an unguarded dereference wedges reset()
         if (this.sourceNode) try { this.sourceNode.disconnect(); } catch (e) { /* already disconnected */ }
         if (this._elementSink) { try { this._elementSink.disconnect(); } catch (e) { /* already disconnected */ } this._elementSink = null; }
+        if (this._elementGate) { try { this._elementGate.disconnect(); } catch (e) { /* already disconnected */ } this._elementGate = null; }
+        if (this._elementSwitch) { clearTimeout(this._elementSwitch); this._elementSwitch = null; }
+        this._elementOn = false;
+        this._feedStatus = null;
         if (this._mutePin) { clearInterval(this._mutePin); this._mutePin = null; }
         if (this._pinOnVolume) { this.videoPlayer.off('volumechange', this._pinOnVolume); this._pinOnVolume = null; }
         if (this._mediaSessionSync) { clearInterval(this._mediaSessionSync); this._mediaSessionSync = null; }
@@ -1857,7 +1872,9 @@ export class HOAST360 {
                     catch (e) { return document.querySelector('#hoast360-player video, .video-js video'); }
                 },
                 onReady: function (n) { scope._onFeedReady(n); },
-                onDegrade: function (why) { scope._onFeedDegrade(why); }
+                onDegrade: function (why, handover) { scope._onFeedDegrade(why, handover); },
+                onRecover: function (handover) { scope._onFeedRecover(handover); },
+                onStatus: function (status) { scope._onFeedStatus(status); }
             });
             // read-only debug surface for measurement harnesses
             window.__hoastAudioFeed = function () { return scope.audioFeed ? scope.audioFeed.stats() : null; };
@@ -1872,6 +1889,16 @@ export class HOAST360 {
             if (this.audioFeed) this.audioFeed.forceDegrade('unsupported-channel-count');
             return;
         }
+        if (order !== this.order && this.audioSetupComplete) {
+            // the feed failed before its first decode, the graph was built
+            // for the element path at the page's order, and the feed's
+            // first decode came with a probe: the graph cannot change order
+            // while it plays
+            console.error('HOAST360: stream is order ' + order + ' but the audio graph was built for order '
+                + this.order + '; the element audio stays');
+            if (this.audioFeed) this.audioFeed.forceDegrade('order-differs-from-graph');
+            return;
+        }
         if (order !== this.order) {
             console.warn('HOAST360: stream is order ' + order + ' (' + n + ' ch); page requested order '
                 + this.order + '. Using the stream order.');
@@ -1882,32 +1909,91 @@ export class HOAST360 {
         this._startSetup();
     }
 
-    _onFeedDegrade(reason) {
+    // THE FEED HANDS THE SOUND OVER, and may take it back (_onFeedRecover):
+    // it stops after decode failures, probes one segment at growing
+    // intervals, and returns when a probe decodes. handover is { atCtx,
+    // fadeS }: the feed's sound fades out linearly from context time atCtx
+    // over fadeS, and the element path fades in over the same span
+    // (_elementPath). Called before the graph is built too: the feed can
+    // fail during set-up (an on-demand manifest that self-fetch cannot
+    // address), and the graph is then built for the element path.
+    _onFeedDegrade(reason, handover) {
         console.warn('HOAST360: element audio path takes over (' + reason + ')');
         this._feedDegraded = true;
-        if (this._noCapture) {
-            // no capture exists in this mode; emergency fallback is the raw
-            // element audio (non-spatial, with the Chromium skew): unpin mute
-            // and restore the player's native muted() so the UI drives the
-            // element again
-            if (this._mutePin) { clearInterval(this._mutePin); this._mutePin = null; }
-            if (this._pinOnVolume) { this.videoPlayer.off('volumechange', this._pinOnVolume); this._pinOnVolume = null; }
-            if (this._mediaSessionSync) { clearInterval(this._mediaSessionSync); this._mediaSessionSync = null; }
-            if (this._origMuted) { this.videoPlayer.muted = this._origMuted; this._origMuted = null; }
-            if (this._origVolume) { this.videoPlayer.volume = this._origVolume; this._origVolume = null; }
-            try {
-                let el = this.videoPlayer.tech({ IWillNotUseThisInPlugins: true }).el();
-                if (el) el.muted = !!this._uiMuted;
-            } catch (e) { /* tech gone */ }
+        if (!this.audioSetupComplete) {
+            this._startSetup();
             return;
         }
-        if (this.rotator && this.sourceNode) {
-            // graph already built: reconnect the field-tested legacy tap
-            this.sourceNode.channelCount = this.numCh;
-            this.sourceNode.connect(this.rotator.in);
-        } else {
-            this._startSetup();
+        this._elementPath(true, handover);
+    }
+
+    // THE FEED TAKES THE SOUND BACK: its first node fades in from atCtx over
+    // fadeS, the element path fades out over the same span.
+    _onFeedRecover(handover) {
+        console.log('HOAST360: the segment feed has the sound again');
+        this._feedDegraded = false;
+        // a graph built while the feed was down has the feed unconnected
+        if (this.audioFeed && this.rotator && this._feedN) this.audioFeed.connectTo(this.rotator.in);
+        this._elementPath(false, handover);
+    }
+
+    // What the page can show about where the sound comes from: the feed's
+    // status (SegmentAudioFeed.status: state 'feed', 'fallback',
+    // 'recovering' or 'off', breaker, reason, probes, probeInS), as the
+    // player event 'audiofeedstatus' (listener(event, status)) on every
+    // change and from audioFeedStatus() at any time; null without a feed.
+    _onFeedStatus(status) {
+        this._feedStatus = status;
+        try { this.videoPlayer.trigger('audiofeedstatus', status); } catch (e) { /* player gone */ }
+    }
+
+    audioFeedStatus() {
+        return this.audioFeed ? this.audioFeed.status() : null;
+    }
+
+    // Makes the element path audible (on) or silent, from the feed's
+    // handover { atCtx, fadeS }, or at once when there is none.
+    // Captured (?capture): the element's capture reaches the rotator
+    // through _elementGate, whose gain ramps over the same span as the
+    // feed's fade, on the same clock, so the two sum to one.
+    // Not captured (the default in feed mode): the element plays out
+    // directly and only its muted flag can switch it, by a timer at atCtx;
+    // that is not sample-accurate, and the step is the browser's. On Safari
+    // the element carries only the silent keep-alive track (Safari drops
+    // the 16-channel Opus set), so the element path is silent there either
+    // way. Neither route lines the element up with the feed: the element's
+    // own audio has Chromium's MSE delay (see IS_CHROMIUM).
+    _elementPath(on, handover) {
+        const ctx = this.context;
+        const now = ctx.currentTime;
+        const at = handover && isFinite(handover.atCtx) ? Math.max(now, handover.atCtx) : now;
+        const fadeS = handover && handover.fadeS > 0 ? handover.fadeS : 0;
+        if (this._noCapture) {
+            if (this._elementSwitch) { clearTimeout(this._elementSwitch); this._elementSwitch = null; }
+            const scope = this;
+            const apply = function () {
+                scope._elementSwitch = null;
+                scope._elementOn = on;
+                if (scope._pinOnVolume) scope._pinOnVolume();
+            };
+            if (at > now) this._elementSwitch = setTimeout(apply, (at - now) * 1000);
+            else apply();
+            return;
         }
+        if (!this.sourceNode || !this.rotator) return;
+        if (!this._elementGate) {
+            this._elementGate = ctx.createGain();
+            this._elementGate.gain.value = 0;
+            this.sourceNode.channelCount = this.numCh;
+            this.sourceNode.connect(this._elementGate);
+            this._elementGate.connect(this.rotator.in);
+        }
+        this._elementOn = on;
+        const g = this._elementGate.gain;
+        g.cancelScheduledValues(at);
+        g.setValueAtTime(on ? 0 : 1, at);
+        if (fadeS > 0) g.linearRampToValueAtTime(on ? 1 : 0, at + fadeS);
+        else g.setValueAtTime(on ? 1 : 0, at);
     }
 
     _setupAudio() {
@@ -1996,36 +2082,33 @@ export class HOAST360 {
         });
 
         if (this._useSegmentFeed && this.audioFeed && this._feedN && !this._feedDegraded) {
-            // The element's audio stays captured by the deliberately
-            // UNCONNECTED sourceNode (an unconnected MediaElementSource is a
-            // silent sink, so the element can never sound and user unmute
-            // cannot cause double audio). Decoded segment audio drives the
-            // graph instead, bypassing Chromium's fixed MSE tap delay.
+            // Decoded segment audio drives the graph, bypassing Chromium's
+            // fixed MSE tap delay. The element stays silent: pinned muted
+            // when not captured (the default), or captured (?capture) and
+            // pulled through _elementSink at zero gain. It joins the graph
+            // only while the feed has handed the sound over (_elementPath).
             this.audioFeed.connectTo(this.rotator.in);
+        } else if (this._useSegmentFeed) {
+            // The feed failed before this graph was built, which is normal,
+            // not exceptional: an on-demand manifest addresses audio with
+            // SegmentBase, self-fetch only understands SegmentTemplate, and
+            // it gives up at once because a manifest shape is not a
+            // transient error. The element path has the sound from the
+            // start, so a feed that recovers can take it back
+            // (_onFeedRecover). Captured, that is through _elementGate. Not
+            // captured, no MediaElementSource exists and none may be made
+            // here: createMediaElementSource reroutes the element into the
+            // graph, so an element about to play its own audio would go
+            // silent. _elementPath then only has the mute pin let the
+            // element sound. This branch once read sourceNode.channelCount
+            // in that mode and threw on null, killing playback outright,
+            // which is how a VOD clip in Safari became a spinner that never
+            // resolved.
+            this._elementPath(true, null);
         } else if (!this._noCapture) {
             this.sourceNode.channelCount = this.numCh;
             this.sourceNode.connect(this.rotator.in);
         }
-        // else: no-capture mode with the feed already degraded, and there is
-        // deliberately nothing to wire.
-        //
-        // _onFeedDegrade handles a degrade that happens mid-session, but the
-        // feed can also fail during SETUP, before this graph is built: an
-        // on-demand manifest addresses audio with SegmentBase, self-fetch only
-        // understands SegmentTemplate, and it gives up immediately because a
-        // manifest shape is not a transient error. Arriving here with
-        // _feedDegraded already true is therefore normal, not exceptional.
-        //
-        // In no-capture mode no MediaElementSource was ever created: the
-        // element is silenced by a mute pin rather than by capture, and
-        // _onFeedDegrade has already released that pin so the element carries
-        // its own audio. This branch used to run anyway and threw on
-        // `null.channelCount`, killing playback outright, which is how a VOD
-        // clip in Safari became a spinner that never resolved.
-        //
-        // Creating the node here instead would be worse than the crash:
-        // createMediaElementSource reroutes the element into the graph, so an
-        // element that was about to play its own audio would go silent.
 
         if (this.zoomEnabled) {
             this.rotator.out.connect(this.multiplier.in);
