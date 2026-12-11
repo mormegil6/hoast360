@@ -27,7 +27,7 @@
 // sample may end the bitstream short of its frames; nothing else is trimmed
 // at the end unless an edit says so. silencedSmp counts the samples at the
 // front of curBytes' part that were decoded as pre-roll and replaced with
-// silence (see RFC_PREROLL_SMP). concealed counts packets libopus refused and
+// silence (see COLD_DISCARD_SMP). concealed counts packets libopus refused and
 // that were decoded as lost (see lostPackets). work counts the packets this
 // call decoded, pre-roll included.
 //
@@ -42,10 +42,10 @@
 // within an Ogg Opus stream, an implementation SHOULD start decoding (and
 // discarding the output) at least 3840 samples (80 ms) prior to the seek
 // target in order to ensure that the output audio is correct by the time it
-// reaches the seek target." Without prevBytes the decoder starts fresh on
-// curBytes, which is exact at the stream's start; anywhere else the first
-// 3840 samples it decodes are that pre-roll, and are silenced (see
-// RFC_PREROLL_SMP).
+// reaches the seek target." The caller passes prevBytes whenever it has them.
+// Without them the decoder starts fresh on curBytes, which is exact at the
+// stream's start; anywhere else the first samples it decodes are that
+// pre-roll, and are silenced (see COLD_DISCARD_SMP).
 
 // The decoder bundle is NOT imported through the build. It embeds its WASM
 // as a yEnc-encoded string, and any re-encoding pass - babel transcoding,
@@ -396,20 +396,32 @@ function keepRange(n, t, dur, ts, win, lastOfStream) {
 // under 1e-6 for about a fifth of one 2 s segment's decode, paid only after a
 // discontinuity.
 const PREROLL_SMP = 19200;
-// A cold decode in the middle of the stream has no earlier packets to pre-roll
-// on, so its own first samples are the pre-roll: RFC 7845 section 4.6 asks
-// for their output to be discarded, and at least 3840 of them. They are
+// A cold decode in the middle of the stream, in samples at 48 kHz: what is
+// discarded from its front. The caller passes the predecessor's bytes
+// whenever it has them, and the decoder pre-rolls on them instead; a cold
+// decode is left for a predecessor that was lost or damaged, or not yet in
+// when the segment had to be decoded. With no earlier packets to pre-roll on,
+// the segment's own first samples are the pre-roll, and RFC 7845 section 4.6
+// asks for that output to be discarded ("start decoding (and discarding the
+// output) at least 3840 samples (80 ms) prior to the seek target"). They are
 // replaced with silence rather than cut, so the chunk keeps its place and its
-// length: the feed finds decoded chunks by their start. Only the RFC's
-// minimum is silenced here, because every sample silenced is audio lost after
-// a hole or a seek. The output after it is still converging, which is what
-// the feed's cold fade, starting where the silence ends, is for: measured
-// (2026-12-11) by decoding every mid-stream segment cold against one pass
-// over the stream, the largest error after the 3840 silenced samples was
-// 6.4e-2 on the test fixture's gated tones and 7.2e-2 on the "directions"
-// clip, with medians over the segments of 6.0e-2 and 3.6e-3. Those are cold
-// decodes, not decodes after a pre-roll on the predecessor as above.
-const RFC_PREROLL_SMP = 3840;
+// length: the feed finds decoded chunks by their start, and fades in where
+// the silence ends. How much: the RFC's 3840 is a minimum, and on this
+// stream's material it leaves the output wrong. Measured (2026-12-11) by
+// decoding every mid-stream segment cold against one pass over the stream,
+// all 16 channels, 10 ms windows, on the test fixture's two signals, the VOD
+// clips "directions", "colortones" and the projection clips, and a capture of
+// the live stream: in the first 30 ms the error reached 1.8 where a segment
+// starts on a burst after silence (fixture bursts, projection clips); from
+// 80 ms on the largest was still 6.4e-2 (fixture), 5.7e-2 (projection),
+// 2.3e-2 ("directions") and 3.0e-3 (live); "colortones" is nearly silent and
+// never exceeded 2.3e-5. The error then halves about every 20 ms; from 200 ms
+// on the largest was 1.1e-3 (the fixture's gated tones), 5.5e-4
+// ("directions"), 6.4e-5 (the fixture's bursts), 5.2e-5 (live) and 8.2e-7
+// (projection). 200 ms is discarded: past it the output is within 1.1e-3 of
+// the stream's own on all of them. The cost is 200 ms of sound at the end of
+// a hole, or after a predecessor that came too late to be decoded first.
+export const COLD_DISCARD_SMP = 9600;
 // The predecessor's tail returned ahead of each segment, for the feed's
 // junction crossfade (XF_SMP in SegmentAudioFeed.js, which must not exceed it).
 export const HEAD_SMP = 960;
@@ -660,7 +672,7 @@ export class WasmOpusBackend {
             // encoder started cold too and the pre-skip covers it); a segment
             // with no tfdt cannot show it is the start
             const streamStart = cur.times[0] != null && cur.times[0] <= win.start;
-            const silenced = !prevBytes && !streamStart && body ? Math.min(body[0].length, RFC_PREROLL_SMP) : 0;
+            const silenced = !prevBytes && !streamStart && body ? Math.min(body[0].length, COLD_DISCARD_SMP) : 0;
             if (silenced) body.forEach(function (c) { c.fill(0, 0, silenced); });
             const headLen = head ? head[0].length : 0, bodyLen = body ? body[0].length : 0;
             if (headLen + bodyLen === 0) throw new Error('segment presents no samples');

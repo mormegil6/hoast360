@@ -57,6 +57,7 @@
 "use strict";
 
 import { probeEmptyEdit, MODELS as EDIT_MODELS, TRIM_MODELS } from './EmptyEditProbe.js';
+import { COLD_DISCARD_SMP } from './WasmOpusBackend.js';
 
 const HORIZON_S = 12;        // decode + schedule this far ahead of the playhead
 const RING_BACK_S = 30;      // encoded ring span behind the playhead
@@ -77,9 +78,14 @@ const JOIN_TOL_S = 0.030;    // chunk considered contiguous within this
 // ahead of it in the queue and its own, with a pump interval to spare.
 const COLD_DEADLINE_S = 0.5;
 const FREEZE_S = 0.9;        // element clock unchanged this long while running: a stall
-// Opus needs this much decoded audio after a cold start before its output is
-// trustworthy (RFC 7845 section 4.6: at least 3840 samples at 48 kHz)
-const OPUS_PREROLL_S = 0.080;
+// A cold decode in the middle of the stream (no predecessor to be had) is
+// silent for its first COLD_DISCARD_SMP samples at 48 kHz, the unconverged
+// output RFC 7845 section 4.6 says to discard (WasmOpusBackend.js gives the
+// measurement), and then fades in from silence over this long, so the sound
+// does not start on a step. A choice, not a standard's number: a raised
+// cosine this short is a declick, and costs almost nothing of the converged
+// sound after it.
+const COLD_FADE_S = 0.010;
 // crossfade span at junctions, in samples: a warm decode makes the overlapped
 // content of consecutive decodes identical, so a linear fade pair sums to 1.0
 // and the join is immune to engine start()-time quantization (real Safari
@@ -703,6 +709,11 @@ export default class SegmentAudioFeed {
         const sf = this._sf;
         if (sf.segs && sf.segs.length) {
             // real timeline: exact t and d per segment, no grid to drift off
+            // From the segment that ends up to 0.5 s before the playhead: a
+            // start or seek within 0.5 s of a segment's start then has that
+            // segment's predecessor too, to decode it warm from. Further in,
+            // the front a cold decode discards (COLD_DISCARD_SMP, then
+            // COLD_FADE_S) lies before the playhead and is never played.
             for (let i = 0; i < sf.segs.length; i++) {
                 const g = sf.segs[i];
                 if (g.t + g.d < elT - 0.5) continue;
@@ -1005,9 +1016,9 @@ export default class SegmentAudioFeed {
                 // A chunk decoded cold because its predecessor was missing
                 // (lost, damaged, or later than the cold deadline) is decoded
                 // again with it once it is in hand, while the scheduler has
-                // not placed the chunk yet and there is time: otherwise its
-                // unconverged first frames, faded in, play again on every
-                // later pass over it, a loop or a seek back
+                // not placed the chunk yet and there is time: otherwise the
+                // front a cold decode discards (_storeDecoded) is missing
+                // again on every later pass over it, a loop or a seek back
                 // (tests/player-audio, damaged-once-loop). The warm result
                 // replaces the cold one when it lands.
                 const rec = this.decoded.get(key);
@@ -1032,7 +1043,8 @@ export default class SegmentAudioFeed {
             // it; its arrival pumps again. The wait ends when the chunk comes
             // close enough to playing that it must be decoded now to be ready
             // (_coldDeadlineS), so a predecessor that never arrives costs only
-            // its own span, and _storeDecoded fades the cold start. It used to
+            // its own span and the front of this chunk that a cold decode
+            // discards (_storeDecoded). It used to
             // end after a fixed 3 s instead, whatever the play time: a segment
             // 2 s late then made its successor decode cold although both were
             // in hand seconds before either played, and the cold one sat
@@ -1114,7 +1126,16 @@ export default class SegmentAudioFeed {
                 // backend checks every packet and throws.)
                 if (prev && ab && ab.length < Math.round((prev.dur + 0.5 * entry.dur) * (ab.sampleRate || self.ctx.sampleRate)))
                     throw new Error('pair decode stopped short (' + ab.length + ' samples)');
-                return { buffer: ab, silencedSmp: 0 };
+                // A lone segment in the middle of the stream is decoded by a
+                // fresh decoder, as the WASM backend's cold decode is, and
+                // its front is discarded the same way (_storeDecoded
+                // silences it). Counted in output samples: a platform that
+                // trims a pre-skip at the start of the file has decoded that
+                // much more before the first of them, so no less is
+                // discarded.
+                const sr = (ab && ab.sampleRate) || self.ctx.sampleRate;
+                const discard = !prev && entry.t >= JOIN_TOL_S ? Math.round(COLD_DISCARD_SMP * sr / 48000) : 0;
+                return { buffer: ab, silencedSmp: discard };
             });
         }
         decoded.then(function (r) {
@@ -1242,21 +1263,25 @@ export default class SegmentAudioFeed {
         }
         const out = this.ctx.createBuffer(ab.numberOfChannels, span, sr);
         const tmp = new Float32Array(span);
-        // A cold decode in the middle of the stream (a live join, a seek, or a
-        // predecessor that never arrived) starts from an unconverged decoder,
-        // whose first frames can be far too loud (see _ensureDecoded). The
-        // WASM backend has already silenced the first 3840 samples, the
-        // pre-roll RFC 7845 section 4.6 says to decode and discard
-        // (silencedSmp); the fade starts where that silence ends, while the
-        // output is still converging. decodeAudioData silences nothing, so
-        // there the fade covers the pre-roll itself. The stream's real start
-        // is exempt: there the encoder started cold too, so the decode is
-        // exact.
+        // A cold decode in the middle of the stream (no predecessor to be
+        // had: it was lost or damaged, it came too late to be decoded first,
+        // or it was never fetched because playback starts too far into this
+        // chunk for its front to be played, see _sfEnsure) starts from an
+        // unconverged decoder, whose first frames can be far too loud (see
+        // _ensureDecoded). Its first silencedSmp samples are
+        // that unconverged output, the pre-roll RFC 7845 section 4.6 says to
+        // decode and discard (COLD_DISCARD_SMP): the WASM backend has already
+        // silenced them, and on the decodeAudioData route they are silenced
+        // here. The sound then fades in from that silence over COLD_FADE_S,
+        // on output that has converged. The stream's real start is exempt:
+        // there the encoder started cold too, so the decode is exact and
+        // nothing is silenced.
         const cold = !prev && entry.t >= JOIN_TOL_S;
         const skip = Math.min(span, silencedSmp || 0);
-        const fadeSmp = cold ? Math.min(span - skip, Math.round(OPUS_PREROLL_S * sr)) : 0;
+        const fadeSmp = skip ? Math.min(span - skip, Math.round(COLD_FADE_S * sr)) : 0;
         for (let c = 0; c < ab.numberOfChannels; c++) {
             ab.copyFromChannel(tmp, c, offset);
+            tmp.fill(0, 0, skip);
             for (let k = 0; k < fadeSmp; k++) tmp[skip + k] *= 0.5 - 0.5 * Math.cos(Math.PI * k / fadeSmp);
             out.copyToChannel(tmp, c, 0);
         }
