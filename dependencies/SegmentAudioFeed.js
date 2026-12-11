@@ -143,8 +143,8 @@ const REJOIN_DEPTH_S = 2;      // and rejoin only with this much decoded again
 const REFETCH_MAX = 2;
 const REFETCH_BACKOFF_MS = 500;
 // How long one decodeAudioData call may take before the feed stops waiting
-// for it. The Web Audio API bounds nothing here, and a call that never
-// settles kept its chunk a first decode in flight for ever: the junction
+// for it. Nothing else bounds the wait, and a call that never settled
+// kept its chunk a first decode in flight for ever: the junction
 // waited for it (_decodePendingAt) and the rest of the stream was silent
 // (tests/player-audio, chromium-decoder-hangs). The same bound as the WASM
 // backend's own (DECODE_TIMEOUT_MS in WasmOpusBackend.js), ten times the
