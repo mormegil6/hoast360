@@ -1841,9 +1841,16 @@ export default class SegmentAudioFeed {
                 if (covered >= MIN_START_AHEAD_S) break;
             }
             if (covered < MIN_START_AHEAD_S) {
+                // how far the stream has more to offer: the ring, and the
+                // fetches of this epoch on their way (a run that starts with
+                // the ring short, after a hand-back or a seek, has asked for
+                // the rest a moment ago; without them it took the ring's end
+                // for the stream's and started on the one chunk in hand)
                 let ringMax = -Infinity;
                 for (let i = 0; i < this.ring.length; i++)
                     ringMax = Math.max(ringMax, this.ring[i].t + this.ring[i].dur);
+                for (const p of this._sfPending)
+                    if (p.epoch === this.epoch) ringMax = Math.max(ringMax, p.t + p.dur);
                 // more is coming: wait, unless what comes next is a chunk that
                 // has failed for good, which will never fill the gap
                 const nextFailed = this.ring.some(function (c) {
