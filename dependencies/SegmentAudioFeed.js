@@ -608,8 +608,21 @@ export default class SegmentAudioFeed {
                 .replace(/\\\$Number(%0\d+d)?\\\$/, '(\\d+)');
             self._sfFails = 0;
             const prevSf = self._sf;
+            // THE PRESENTATION'S LAST SEGMENT, whose last Opus sample may end
+            // the bitstream short of its frames: the one place where the
+            // decoder trims a packet by its duration (see keepRange in
+            // WasmOpusBackend.js). Known only for a manifest that says it is
+            // complete (type="static") and has one Period, from the end of
+            // its timeline; a live manifest's timeline ends at the edge, not
+            // at the end of the stream, and an @duration grid has no last
+            // entry to read. Where it is not known nothing is trimmed, and at
+            // most one packet's padding plays at the very end.
+            const mpdEl = doc.querySelector('MPD');
+            const complete = !!mpdEl && (mpdEl.getAttribute('type') || '') === 'static'
+                && doc.querySelectorAll('Period').length === 1;
             const next = { aInitUrl: A.init, aMedia: A.media, aStart: A.start,
                            segs: A.segs, segDur: A.segDur || V.segDur, p0: A.p0,
+                           lastN: complete && A.segs.length ? A.segs[A.segs.length - 1].n : null,
                            vNumberRe: new RegExp(esc + '$'), dN: A.start - V.start,
                            at: performance.now() };
             // A REBASED TIMELINE IS A DISCONTINUITY, whatever the init bytes
@@ -813,7 +826,8 @@ export default class SegmentAudioFeed {
             // the old timeline and must not enter the new epoch's ring
             if (epochAtStart !== self.epoch) return;
             self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
-                                      representationId: '0', startTime: t, duration: dur },
+                                      representationId: '0', startTime: t, duration: dur,
+                                      last: self._sf != null && n === self._sf.lastN },
                            response: ab });
         }).catch(function (err) {
             self._sfPending.delete(pending);
@@ -898,6 +912,7 @@ export default class SegmentAudioFeed {
             t: r.startTime,
             dur: (typeof r.duration === 'number' && isFinite(r.duration) && r.duration > 0) ? r.duration : 5,
             bytes: new Uint8Array(e.response.slice(0)),
+            last: !!r.last,
         };
         // ordered insert; loads can complete out of order after retries
         let i = this.ring.length;
@@ -1078,7 +1093,8 @@ export default class SegmentAudioFeed {
             // what comes back is this chunk's samples behind a short head of
             // the predecessor's tail.
             decoded = this.decodeBackend.decode(this.ctx, init.bytes,
-                                                prev ? prev.bytes : null, entry.bytes);
+                                                prev ? prev.bytes : null, entry.bytes,
+                                                { last: entry.last });
         } else {
             // decodeAudioData keeps no decoder state between calls and takes
             // only a whole file, so the predecessor that warms the decoder is
@@ -1094,8 +1110,7 @@ export default class SegmentAudioFeed {
                 // read the predecessor and stop at a damaged second half
                 // without failing, and tail-anchoring that output would
                 // replay the predecessor in this chunk's slot. (The WASM
-                // backend returns only a short head of the predecessor, so
-                // this check does not apply to it.)
+                // backend checks every packet and throws.)
                 if (prev && ab && ab.length < Math.round((prev.dur + 0.5 * entry.dur) * (ab.sampleRate || self.ctx.sampleRate)))
                     throw new Error('pair decode stopped short (' + ab.length + ' samples)');
                 return { buffer: ab };
@@ -1126,7 +1141,7 @@ export default class SegmentAudioFeed {
             // (decodeAudioData reads the whole predecessor, and a result that
             // stops short is rejected above; the WASM backend reads the
             // predecessor's last packets after a discontinuity, and throws on
-            // a segment it cannot parse), so it is tried once more alone; if
+            // any packet libopus refuses), so it is tried once more alone; if
             // that works, the predecessor was the bad one. A chunk
             // that fails alone gets one retry and is then given up for good,
             // and the junction steps over it as a hole. It used to be
@@ -1199,9 +1214,18 @@ export default class SegmentAudioFeed {
             offset -= preSmp;
             span += preSmp;
         } else {
-            // chain start: account the stream-start loss (pre-skip region) so
-            // the successor still lands at the true junction and this chunk is
-            // placed where its surviving samples belong
+            // chain start: whatever the decode presents short of the
+            // manifest's duration is counted as lost at the front, so the
+            // successor still lands at the true junction and this chunk is
+            // placed where its surviving samples belong. On the WASM backend
+            // that is the pre-skip at the stream's start, which it trims from
+            // the container. Its other trim, the last sample of a complete
+            // presentation's last segment, leaves no shortfall: the manifest's
+            // duration is the sum of the sample durations (both packagers this
+            // stack uses write it so). A segment whose sample durations jitter
+            // decodes longer than the manifest says, and nothing is counted.
+            // decodeAudioData is a whole-file decode, which may trim the
+            // pre-skip at the start of any file it is given.
             const frontLoss = Math.max(0, Math.round(entry.dur * sr) - ab.length);
             tEff = entry.t + frontLoss / sr;
             span = ab.length;

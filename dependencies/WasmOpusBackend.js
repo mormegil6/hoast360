@@ -16,17 +16,17 @@
 // issue #129) and silently decoded 16 channels as stereo, which is why this
 // backend once built the decoder from source.
 //
-// CONTRACT. decode(ctx, initBytes, prevBytes, curBytes) resolves to
-// { buffer, headSmp, work }. buffer is an AudioBuffer at the STREAM's rate
-// (48 kHz), not the context's; the source nodes resample on playout, and
-// _storeDecoded reads its sampleRate. It holds the samples curBytes decodes
-// to, preceded, when prevBytes is given, by headSmp samples of the
-// predecessor's own tail: the feed crossfades its junctions over those. The
-// library drops the OpusHead pre-skip after every decoder start (see
-// _decoder): at the stream's start that is the trim the stream needs, after a
-// discontinuity it falls inside the discarded pre-roll, and a cold start in
-// the middle of the stream loses those samples. work counts the packets this
-// call decoded, pre-roll included.
+// CONTRACT. decode(ctx, initBytes, prevBytes, curBytes, opts) resolves to
+// { buffer, headSmp, work }. buffer is an AudioBuffer
+// at the STREAM's rate (48 kHz), not the context's; the source nodes resample
+// on playout, and _storeDecoded reads its sampleRate. It holds every sample
+// curBytes presents, trimmed exactly as the container says (see presentWindow
+// and keepRange), preceded, when prevBytes is given, by headSmp samples of the
+// predecessor's own tail: the feed crossfades its junctions over those.
+// opts.last says curBytes is the presentation's last segment, whose last
+// sample may end the bitstream short of its frames; nothing else is trimmed
+// at the end unless an edit says so. work counts the packets this call
+// decoded, pre-roll included.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -107,8 +107,8 @@ function loadDecoderLib() {
     return load;
 }
 
-// ---- fMP4 demux, verbatim from the proven iPhone poc (scratch/ios-probe/
-// wasm-poc.html, junction 1.5x on two devices) -------------------------------
+// ---- fMP4 demux, first written for the iPhone poc (scratch/ios-probe/
+// wasm-poc.html in the ambisonic-box repo) -----------------------------------
 
 function* boxes(dv, off, end) {
     end = end === undefined ? dv.byteLength : end;
@@ -123,59 +123,87 @@ function* boxes(dv, off, end) {
     }
 }
 
-// A media segment is one or more moof+mdat pairs. Per-sample sizes live in
-// trun when present; a muxer encoding fixed-size frames (ffmpeg's dash muxer
-// with libopus does this) instead writes ONE default_sample_size in tfhd and
-// omits the per-sample field entirely - the poc's demuxer only ever met the
-// per-sample layout and refused the other. Each pair's sizes must sum to its
-// mdat exactly or the parse is refused: a truncated fetch must fail loudly
-// here, never decode as garbage.
-export function extractPackets(ab) {
+function child(dv, box, type) {
+    for (const b of boxes(dv, box.s, box.e)) if (b.t === type) return b;
+    return null;
+}
+
+// A media segment is one or more moof+mdat pairs. Per-sample sizes and
+// durations live in trun when present; a muxer encoding fixed-size frames
+// (ffmpeg's dash muxer with libopus does this) instead writes ONE
+// default_sample_size in tfhd and omits the per-sample field entirely. A
+// missing duration falls back to tfhd's default and then to the init
+// segment's trex default. Each pair's sizes must
+// sum to its mdat exactly or the parse is refused: a truncated fetch must fail
+// loudly here, never decode as garbage.
+//
+// Returns { packets, durations, times }: times[i] is packet i's decode time in
+// the track's timescale, from tfdt (baseMediaDecodeTime) plus the durations
+// before it, or null when the segment carries no tfdt and its place in the
+// stream is therefore unknown.
+export function parseSegment(ab, trexDuration) {
     const dv = new DataView(ab);
-    const pk = [];
-    let pending = null;   // sizes[] from the moof awaiting its mdat
+    const packets = [], durations = [], times = [];
+    let pending = null;   // { sizes, durs, t0 } from the moof awaiting its mdat
+    let clock = null;     // decode time just past the last sample read
     for (const b of boxes(dv, 0)) {
         if (b.t === 'moof') {
-            const sizes = [];
+            const sizes = [], durs = [];
+            let t0 = null;
             for (const b2 of boxes(dv, b.s, b.e)) if (b2.t === 'traf') {
-                let defaultSize = null;
+                let defaultSize = null, defaultDur = trexDuration == null ? null : trexDuration;
                 for (const b3 of boxes(dv, b2.s, b2.e)) {
                     if (b3.t === 'tfhd') {
                         const tf = dv.getUint32(b3.s) & 0xFFFFFF;
                         let p = b3.s + 8;                    // version/flags + track_ID
                         if (tf & 0x01) p += 8;               // base_data_offset
                         if (tf & 0x02) p += 4;               // sample_description_index
-                        if (tf & 0x08) p += 4;               // default_sample_duration
+                        if (tf & 0x08) { defaultDur = dv.getUint32(p); p += 4; }
                         if (tf & 0x10) defaultSize = dv.getUint32(p);
+                    }
+                    if (b3.t === 'tfdt') {
+                        t0 = dv.getUint8(b3.s) === 1 ? Number(dv.getBigUint64(b3.s + 4)) : dv.getUint32(b3.s + 4);
                     }
                     if (b3.t === 'trun') {
                         const flags = dv.getUint32(b3.s) & 0xFFFFFF, n = dv.getUint32(b3.s + 4);
                         let p = b3.s + 8;
                         if (flags & 1) p += 4; if (flags & 4) p += 4;
                         for (let i = 0; i < n; i++) {
-                            let ss = defaultSize;
-                            [0x100, 0x200, 0x400, 0x800].forEach(function (bit, k) {
-                                if (flags & bit) { if (k === 1) ss = dv.getUint32(p); p += 4; }
-                            });
+                            let ss = defaultSize, dd = defaultDur;
+                            if (flags & 0x100) { dd = dv.getUint32(p); p += 4; }
+                            if (flags & 0x200) { ss = dv.getUint32(p); p += 4; }
+                            if (flags & 0x400) p += 4;
+                            if (flags & 0x800) p += 4;
                             if (ss == null) throw new Error('no sample size in trun or tfhd');
-                            sizes.push(ss);
+                            sizes.push(ss); durs.push(dd);
                         }
                     }
                 }
             }
-            pending = sizes;
+            if (t0 != null) clock = t0;
+            pending = { sizes: sizes, durs: durs, t0: clock };
         }
         if (b.t === 'mdat') {
             if (!pending) throw new Error('mdat before moof');
-            const total = pending.reduce(function (a, x) { return a + x; }, 0);
+            const total = pending.sizes.reduce(function (a, x) { return a + x; }, 0);
             if (total !== b.e - b.s) throw new Error('trun/mdat mismatch');
-            let o = b.s;
-            for (const sz of pending) { pk.push(new Uint8Array(ab.slice(o, o + sz))); o += sz; }
+            let o = b.s, t = pending.t0;
+            for (let i = 0; i < pending.sizes.length; i++) {
+                const sz = pending.sizes[i], dd = pending.durs[i];
+                packets.push(new Uint8Array(ab.slice(o, o + sz))); o += sz;
+                durations.push(dd); times.push(t);
+                t = (t == null || dd == null) ? null : t + dd;
+            }
+            clock = t;
             pending = null;
         }
     }
-    if (!pk.length) throw new Error('no moof+mdat pairs in segment');
-    return pk;
+    if (!packets.length) throw new Error('no moof+mdat pairs in segment');
+    return { packets: packets, durations: durations, times: times };
+}
+
+export function extractPackets(ab) {
+    return parseSegment(ab, null).packets;
 }
 
 // The dOps box in the init segment carries the multistream layout. Found by
@@ -201,6 +229,62 @@ export function parseDops(ab) {
     throw new Error('no dOps in init segment');
 }
 
+// What the init segment says about timing: the track's timescale (mdhd), the
+// movie's (mvhd), the first edit that is not empty (elst), and trex's default
+// sample duration. The init is expected to hold the one Opus track.
+export function parseInit(ab) {
+    const dv = new DataView(ab);
+    const out = { dops: parseDops(ab), timescale: 48000, movieTimescale: 1000, edit: null, trexDuration: null };
+    function ts(b) { return dv.getUint32(b.s + (dv.getUint8(b.s) === 1 ? 20 : 12)); }
+    for (const moov of boxes(dv, 0)) {
+        if (moov.t !== 'moov') continue;
+        for (const b of boxes(dv, moov.s, moov.e)) {
+            if (b.t === 'mvhd') out.movieTimescale = ts(b) || out.movieTimescale;
+            if (b.t === 'mvex') {
+                const trex = child(dv, b, 'trex');
+                if (trex) out.trexDuration = dv.getUint32(trex.s + 12);
+            }
+            if (b.t !== 'trak') continue;
+            const mdia = child(dv, b, 'mdia'), mdhd = mdia && child(dv, mdia, 'mdhd');
+            if (mdhd) out.timescale = ts(mdhd) || out.timescale;
+            const edts = child(dv, b, 'edts'), elst = edts && child(dv, edts, 'elst');
+            if (elst) {
+                const v = dv.getUint8(elst.s), n = dv.getUint32(elst.s + 4);
+                let p = elst.s + 8;
+                for (let i = 0; i < n && p + (v === 1 ? 20 : 12) <= elst.e; i++) {
+                    const dur = v === 1 ? Number(dv.getBigUint64(p)) : dv.getUint32(p);
+                    const mt = v === 1 ? Number(dv.getBigInt64(p + 8)) : dv.getInt32(p + 4);
+                    p += v === 1 ? 20 : 12;
+                    if (mt === -1) continue;   // an empty edit delays the track, it trims nothing
+                    out.edit = { mediaTime: mt, segmentDuration: dur };
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The span of the track, in its own timescale, that is presented. Encapsulation
+// of Opus in ISO Base Media File Format (v0.6.8, opus-codec.org), 4.4: "An edit
+// in the Edit List Box can achieve this demand", with "media_time = the number
+// of the priming samples" and "segment_duration = the number of the valid
+// samples", where a segment_duration of 0 "represents implicit duration equal
+// to the sum of the duration of all samples". Its 4.3.2 calls dOps PreSkip
+// "informative only" for that purpose. A file with no edit list (Shaka
+// Packager writes none) still has the OpusHead's pre-skip, which RFC 7845
+// section 4.2 says "SHOULD be skipped (decoded but discarded) at the beginning
+// of the stream", so that is the fallback.
+function presentWindow(info) {
+    const e = info.edit;
+    if (e) {
+        const end = e.segmentDuration > 0
+            ? e.mediaTime + e.segmentDuration * info.timescale / info.movieTimescale : Infinity;
+        return { start: e.mediaTime, end: end };
+    }
+    return { start: info.dops.preSkip * info.timescale / 48000, end: Infinity };
+}
+
 // Samples at 48 kHz that one Opus packet decodes to, from its TOC byte
 // (RFC 6716 section 3.1, Table 2, and 3.2.5 for code 3). In a multistream
 // sample every stream's packet has the same duration (Encapsulation of Opus
@@ -222,6 +306,46 @@ export function opusPacketSamples(pkt) {
     const n = frames * unit * 120;
     if (n > 5760) throw new Error('Opus packet longer than 120 ms');
     return n;
+}
+
+// How many of a packet's decoded samples are presented, and from which one.
+// The front is cut where the packet starts before the presented span (the
+// pre-skip at the stream's start), the end where it runs past the span's end
+// (an edit with a segment_duration). A sample's own duration trims only the
+// LAST sample of the bitstream. Encapsulation of Opus in ISOBMFF 4.3.4 gives
+// every other sample the duration of its frames ("The duration of Opus sample
+// is given by multiplying the total of frame sizes for a single Opus bitstream
+// expressed in seconds by the value of the timescale field in the Media Header
+// Box") and lets only that one say less: "To indicate the valid samples
+// excluding the padded samples at the end of Opus bitstream, the duration of
+// the last Opus sample of an Opus bitstream is given by multiplying the number
+// of the valid samples by the value produced by dividing the value of the
+// timescale field in the Media Header Box by 48000" (Shaka ends the VOD clips
+// this way: 7000 of 20000 microseconds). A duration that differs from the
+// frames anywhere else is timestamp jitter, not trimming, and every decoded
+// sample is kept: earshot's live output carries such durations wherever its
+// input's timestamps jump (952, and 432 to 480 where the demo loop wraps,
+// measured 2026-12-11), and cutting them out spliced real audio out of the
+// middle of a segment as a hard splice. The feed places each segment by the
+// manifest, which ends it where the durations say, and so drops the
+// difference at the segment's front, under its junction crossfade. Only the
+// caller
+// knows which sample is the bitstream's last (lastOfStream). A duration is
+// only as fine as the timescale, so a shortfall under one tick is rounding,
+// not trimming: at a 1 ms timescale a 2.5 ms frame can only be written as 2 or
+// 3. A packet whose place in the stream is unknown (no tfdt) is not trimmed at
+// the front.
+function keepRange(n, t, dur, ts, win, lastOfStream) {
+    let from = 0, to = n;
+    if (lastOfStream && dur != null) {
+        const d48 = dur * 48000 / ts;
+        if (n - d48 >= 48000 / ts) to = Math.max(0, Math.round(d48));
+    }
+    if (t != null) {
+        if (t < win.start) from = Math.min(to, Math.ceil((win.start - t) * 48000 / ts));
+        if (t + n * ts / 48000 > win.end) to = Math.max(from, Math.min(to, Math.ceil((win.end - t) * 48000 / ts)));
+    }
+    return { from: from, to: Math.max(from, to) };
 }
 
 // ---- the backend -----------------------------------------------------------
@@ -247,6 +371,7 @@ export class WasmOpusBackend {
         this._cfgKey = null;
         this._fresh = false;    // the decoder has decoded nothing since it was built or reset
         this._last = null;      // { bytes, head }: the segment the decoder state follows, and its tail
+        this._info = null;      // { bytes, info }: parseInit of the last init seen
         this._queue = Promise.resolve();  // the decoder is stateful; serialize
         this._destroyed = false;
     }
@@ -268,11 +393,12 @@ export class WasmOpusBackend {
         ]).finally(function () { if (timer) clearTimeout(timer); });
     }
 
-    decode(ctx, initBytes, prevBytes, curBytes) {
+    decode(ctx, initBytes, prevBytes, curBytes, opts) {
         const self = this;
+        const last = !!(opts && opts.last);
         // chain unconditionally: a rejected call must not wedge the queue
         const run = this._queue.then(function () {
-            return self._decodePcm(initBytes, prevBytes, curBytes);
+            return self._decodePcm(initBytes, prevBytes, curBytes, last);
         });
         // Chain the NEXT call on completion only - never on the value. A
         // plain `run.catch(...)` resolves WITH the pcm, pinning the last
@@ -307,10 +433,11 @@ export class WasmOpusBackend {
         const Ctor = (inBrowser && OpusDecoderLib.OpusDecoderWebWorker)
             || OpusDecoderLib.OpusDecoder;
         this._threaded = Ctor === OpusDecoderLib.OpusDecoderWebWorker;
-        // The library drops preSkip samples at the start of its output after
-        // every start and reset (see CONTRACT).
+        // preSkip 0: the library would drop that many samples after every
+        // start and reset, in the middle of the stream too. Trimming is done
+        // here, from the container (presentWindow, keepRange).
         const dec = new Ctor({
-            preSkip: cfg.preSkip, channels: cfg.ch, streamCount: cfg.streams,
+            preSkip: 0, channels: cfg.ch, streamCount: cfg.streams,
             coupledStreamCount: cfg.coupled, channelMappingTable: cfg.map,
         });
         try {
@@ -340,12 +467,41 @@ export class WasmOpusBackend {
         this._fresh = true;
     }
 
-    // Decode packets with the decoder as it stands.
-    async _run(packets) {
+    // Decode packets with the decoder as it stands and keep what the
+    // container presents of each (keepRange); lastIdx is the index among them
+    // of the bitstream's last sample, or -1. A packet libopus refuses does not
+    // make the library throw: it logs, outputs no samples for that packet and
+    // lists it in errors. Its samples would be missing and every later sample
+    // misplaced, so the call fails.
+    async _run(packets, durations, times, info, win, lastIdx) {
         if (!packets.length) return null;
         this._fresh = false;
+        const counts = packets.map(opusPacketSamples);
         const r = await this._dec.decodeFrames(packets);
-        return r.channelData;
+        if (r.errors && r.errors.length)
+            throw new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0]));
+        const total = counts.reduce(function (a, x) { return a + x; }, 0);
+        if (r.channelData[0].length !== total)
+            throw new Error('decoded ' + r.channelData[0].length + ' samples where the packets hold ' + total);
+        const keep = [];
+        let at = 0, kept = 0;
+        for (let i = 0; i < packets.length; i++) {
+            const k = keepRange(counts[i], times[i], durations[i], info.timescale, win, i === lastIdx);
+            if (k.to > k.from) {
+                const last = keep[keep.length - 1];
+                if (last && last[1] === at + k.from) last[1] = at + k.to;
+                else keep.push([at + k.from, at + k.to]);
+                kept += k.to - k.from;
+            }
+            at += counts[i];
+        }
+        return r.channelData.map(function (c) {
+            if (keep.length === 1 && keep[0][0] === 0 && keep[0][1] === c.length) return c;
+            const o = new Float32Array(kept);
+            let w = 0;
+            keep.forEach(function (s) { o.set(c.subarray(s[0], s[1]), w); w += s[1] - s[0]; });
+            return o;
+        });
     }
 
     // After a discontinuity: decode enough of the predecessor's last packets
@@ -353,20 +509,25 @@ export class WasmOpusBackend {
     // predecessor shorter than that is decoded whole; if it is the stream's
     // first segment, that is the decode "from the beginning of the stream,
     // applying pre-skip as normal" that RFC 7845 section 4.6 asks for when the
-    // pre-roll would reach back past the start.
-    async _preroll(prevBytes) {
-        const prev = extractPackets(toAb(prevBytes));
-        let i = prev.length, n = 0;
-        while (i > 0 && n < PREROLL_SMP + HEAD_SMP) n += opusPacketSamples(prev[--i]);
-        const pcm = await this._run(prev.slice(i));
-        return { packets: prev.length - i,
+    // pre-roll would reach back past the start. The predecessor has a
+    // successor, so none of its samples is the bitstream's last.
+    async _preroll(prevBytes, info, win) {
+        const prev = parseSegment(toAb(prevBytes), info.trexDuration);
+        let i = prev.packets.length, n = 0;
+        while (i > 0 && n < PREROLL_SMP + HEAD_SMP) n += opusPacketSamples(prev.packets[--i]);
+        const pcm = await this._run(prev.packets.slice(i), prev.durations.slice(i),
+                                    prev.times.slice(i), info, win, -1);
+        return { packets: prev.packets.length - i,
                  head: pcm && pcm.map(function (c) { return c.subarray(Math.max(0, c.length - HEAD_SMP)); }) };
     }
 
-    async _decodePcm(initBytes, prevBytes, curBytes) {
-        const cfg = parseDops(toAb(initBytes));
-        await this._decoder(cfg);
-        const cur = extractPackets(toAb(curBytes));
+    async _decodePcm(initBytes, prevBytes, curBytes, last) {
+        if (!this._info || this._info.bytes !== initBytes)
+            this._info = { bytes: initBytes, info: parseInit(toAb(initBytes)) };
+        const info = this._info.info, win = presentWindow(info);
+        await this._decoder(info.dops);
+        const cur = parseSegment(toAb(curBytes), info.trexDuration);
+        const lastIdx = last ? cur.packets.length - 1 : -1;
         let head = null, work = 0;
         try {
             if (prevBytes && this._last && this._last.bytes === prevBytes) {
@@ -376,16 +537,16 @@ export class WasmOpusBackend {
                 this._last = null;
                 await this._restart();
                 if (prevBytes) {
-                    const p = await this._preroll(prevBytes);
+                    const p = await this._preroll(prevBytes, info, win);
                     work += p.packets; head = p.head;
                 }
             }
-            const body = await this._run(cur);
-            work += cur.length;
+            const body = await this._run(cur.packets, cur.durations, cur.times, info, win, lastIdx);
+            work += cur.packets.length;
             const headLen = head ? head[0].length : 0, bodyLen = body ? body[0].length : 0;
-            if (headLen + bodyLen === 0) throw new Error('segment decoded to no samples');
+            if (headLen + bodyLen === 0) throw new Error('segment presents no samples');
             const channelData = [];
-            for (let c = 0; c < cfg.ch; c++) {
+            for (let c = 0; c < info.dops.ch; c++) {
                 const o = new Float32Array(headLen + bodyLen);
                 if (headLen) o.set(head[c], 0);
                 if (bodyLen) o.set(body[c], headLen);
@@ -396,7 +557,7 @@ export class WasmOpusBackend {
                 head: channelData.map(function (c) { return c.slice(Math.max(0, c.length - HEAD_SMP)); }),
             };
             return { channelData: channelData, headSmp: headLen,
-                     work: { packets: work, segmentPackets: cur.length } };
+                     work: { packets: work, segmentPackets: cur.packets.length } };
         } catch (e) {
             // the decoder's state is no longer that of any whole segment
             this._last = null;
