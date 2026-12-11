@@ -115,6 +115,11 @@ const COLD_FRONT_WAIT_S = 1.0;
 // decodeAudioData decodes the whole pair. No larger than the backend's
 // HEAD_SMP.
 const XF_SMP = 256;
+// The longest an Opus packet can be, in samples at 48 kHz. RFC 6716 section
+// 3.2.5: "the audio duration contained within a packet MUST NOT exceed 120
+// ms". The slack of the sample count check where a stream's container cannot
+// be read (_fewestDecodedSmp).
+const MAX_OPUS_PACKET_SMP = 5760;
 // live MPD refresh: reread when the horizon nears the snapshot's last known
 // segment, rate-limited so a stalled edge cannot spin
 const MPD_REFRESH_LEAD_S = 4;
@@ -1453,6 +1458,48 @@ export default class SegmentAudioFeed {
         return init.info;
     }
 
+    // The most a decoder trims from the front of what it is given, in
+    // samples at rate sr: the stream's pre-skip, which RFC 7845 section 4.2
+    // says "SHOULD be skipped (decoded but discarded) at the beginning of the
+    // stream", read from the init (dOps) or, larger where it is, from the
+    // edit list's first media_time (the WASM backend trims by that one;
+    // WasmOpusBackend.js, presentWindow). decodeAudioData is a whole-file
+    // decode and may trim it from any file it is given. One longest Opus
+    // packet where the init cannot be read.
+    _preSkipSmp(epoch, sr) {
+        const info = this._initInfo(this._initFor(epoch));
+        if (!info) return Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
+        const edit = info.edit ? Math.ceil(info.edit.mediaTime * 48000 / info.timescale) : 0;
+        return Math.ceil(Math.max(info.dops.preSkip, edit) * sr / 48000);
+    }
+
+    // The fewest samples, at rate sr, that a whole-file decode of these
+    // chunks in order (decodeAudioData) returns when it has decoded them all:
+    // what their packets decode to (from the containers, _timingOf), less
+    // the pre-skip trimmed at the front (_preSkipSmp), and for the stream's
+    // last chunk less the padding its last sample's duration cuts off
+    // (Encapsulation of Opus in ISOBMFF 4.3.4, see keepRange in
+    // WasmOpusBackend.js), and one sample for the rate conversion. Where a
+    // container cannot be read (a WebM stream), from the manifest's
+    // durations less one longest Opus packet (MAX_OPUS_PACKET_SMP), which
+    // covers this stack's pre-skip (312 samples) and the end padding.
+    _fewestDecodedSmp(chunks, sr) {
+        const info = this._initInfo(this._initFor(chunks[0].epoch));
+        let smp = 0;
+        for (let i = 0; i < chunks.length && smp !== null; i++) {
+            const tm = info ? this._timingOf(chunks[i]) : null;
+            if (!tm) { smp = null; break; }
+            let n = tm.smp;
+            if (chunks[i].last && tm.end !== null)
+                n = Math.min(n, Math.round((tm.end - tm.t0) * 48000 / info.timescale));
+            smp += n;
+        }
+        if (smp !== null) return Math.floor(smp * sr / 48000) - this._preSkipSmp(chunks[0].epoch, sr) - 1;
+        let s = 0;
+        chunks.forEach(function (c) { s += c.dur; });
+        return Math.floor(s * sr) - Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
+    }
+
     // True while a run is starting (no anchor: a start, a seek, a rejoin) and
     // the start would play some of the first frontS seconds of the chunk at
     // chunkT, the front its cold decode discarded (a decoded chunk's
@@ -1526,9 +1573,14 @@ export default class SegmentAudioFeed {
                 // A pair decode must cover both halves. decodeAudioData can
                 // read the predecessor and stop at a damaged second half
                 // without failing, and tail-anchoring that output would
-                // replay the predecessor in this chunk's slot. (The WASM
-                // backend checks every packet and throws.)
-                if (prev && ab && ab.length < Math.round((prev.dur + 0.5 * entry.dur) * (ab.sampleRate || self.ctx.sampleRate)))
+                // replay the predecessor in this chunk's slot. Checked
+                // against the samples the containers say the pair holds
+                // (_fewestDecodedSmp). Before, up to half of the chunk could
+                // be missing and pass, and that much of the predecessor was
+                // played in its place (tests/player-audio,
+                // chromium-pair-stops-short). (The WASM backend counts every
+                // packet's samples itself and throws.)
+                if (prev && ab && ab.length < self._fewestDecodedSmp([prev, entry], ab.sampleRate || self.ctx.sampleRate))
                     throw new Error('pair decode stopped short (' + ab.length + ' samples)');
                 // A lone segment in the middle of the stream is decoded by a
                 // fresh decoder, as the WASM backend's cold decode is, and
@@ -1890,7 +1942,17 @@ export default class SegmentAudioFeed {
             // decodes longer than the manifest says, and nothing is counted.
             // decodeAudioData is a whole-file decode, which may trim the
             // pre-skip at the start of any file it is given.
-            const frontLoss = Math.max(0, Math.round(entry.dur * sr) - ab.length);
+            // Only as much as a decoder trims at the front of what it is
+            // given: the stream's pre-skip (_preSkipSmp). A shortfall beyond
+            // that is a decode that stopped short at its tail (a
+            // decodeAudioData decode of damaged bytes may, without
+            // failing), and counted as front loss it placed the whole chunk
+            // late by the missing amount (tests/player-audio,
+            // chromium-cold-decode-stops-short). The chunk is placed by its
+            // front, and the junction after its last sample is a gap the
+            // scheduler places its successor across (_schedule).
+            const frontLoss = Math.min(Math.max(0, Math.round(entry.dur * sr) - ab.length),
+                                       this._preSkipSmp(entry.epoch, sr));
             tEff = entry.t + frontLoss / sr;
             span = ab.length;
         }
@@ -3112,8 +3174,10 @@ export default class SegmentAudioFeed {
     // is not decoded again: the probe has failed. What decodes warm is kept
     // (_storeDecoded) for the run that follows. Resolves true when the chunk
     // decodes to a buffer the scheduler can place: the stream's channel
-    // count, and at least as long as the segment less the share a pair
-    // decode on the decodeAudioData route may stop short by (see there).
+    // count, and on the decodeAudioData route every sample the containers
+    // say it holds (_fewestDecodedSmp; the WASM backend counts them itself
+    // and throws). A decode that stopped short is placed by the feed, but it
+    // says the bytes are damaged, not that the decoder works.
     //
     // A PROBE IS JUDGED ON ITS OWN CHUNK. The predecessor in front of it is
     // often one nobody has decoded: on the Chromium route dash.js goes on
@@ -3155,7 +3219,7 @@ export default class SegmentAudioFeed {
             const ab = r && r.buffer;
             const sr = (ab && ab.sampleRate) || self.ctx.sampleRate;
             if (!ab || (self.N && ab.numberOfChannels !== self.N)
-                || ab.length < Math.round(0.5 * entry.dur * sr))
+                || (!self.decodeBackend && ab.length < self._fewestDecodedSmp(prev ? [prev, entry] : [entry], sr)))
                 throw new Error('the probe decoded to ' + (ab ? ab.numberOfChannels + ' channels, ' + ab.length + ' samples' : 'nothing'));
             self._decodeCostS += 0.3 * ((performance.now() - startedAt) / 1000 - self._decodeCostS);
             if (self.destroyed || self._entryFor(key) !== entry) return true;
