@@ -68,7 +68,12 @@ const HARD_RESYNC_S = 0.100; // |drift| above this: flush and re-anchor
 const FADE_S = 0.003;        // micro-fade at corrections, holes, run starts
 const RAMP_S = 0.020;        // fade-out of the run's bus at a flush (see _flush)
 const STALL_FADE_S = 0.050;  // slower fade when the element stalls
-const PUMP_MS = 500;         // scheduler tick; also woken by events
+const PUMP_MS = 500;         // scheduler tick; also woken by events and at deadlines (_pump)
+// How long after a looping clip's predicted end the clock is looked at for
+// the wrap (_wrapDeadline): late enough that the element has wrapped, and
+// if it has not, the watch is armed again from the clock it then reads. A
+// choice, not a standard's number.
+const WRAP_WATCH_S = 0.010;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // Two media times are taken as the same point within this: a chunk's start
 // and the junction it is to be placed at (_decodedNear and the queries after
@@ -86,7 +91,13 @@ const JOIN_TOL_S = 0.030;
 // decoded warm, until it is this close to playing; then it is decoded cold, so
 // it is ready if the predecessor never comes. The margin is this plus two
 // decodes as this device has recently timed them (queueing included): one
-// ahead of it in the queue and its own, with a pump interval to spare.
+// ahead of it in the queue and its own. Also how close to playing a cold
+// chunk waits for its warm decode (_schedule). The pump wakes at both
+// deadlines (_deadlineIn), so this is a margin for a decode slower than the
+// recent ones and for a wake that runs late on a busy main thread. It was
+// one pump interval (PUMP_MS) when only the timer pump took these
+// decisions. A choice, not a standard's number; the listening test gives
+// the same sound with 0.25 (2026-12-11), so it is not tuned by it.
 const COLD_DEADLINE_S = 0.5;
 const FREEZE_S = 0.9;        // element clock unchanged this long while running: a stall
 // A cold decode in the middle of the stream (no predecessor to be had) is
@@ -144,9 +155,15 @@ const STRIKE_LIMIT = 3;      // segments failing in a row, none decoding between
 const UNDERRUN_FLOOR_S = 0.1;  // fade out when scheduled audio runs this low
 // The junction waits for a chunk that is still being fetched or decoded only
 // while more than this much audio is still scheduled ahead of it; below that it
-// gives the chunk up as a hole. One pump interval plus a margin, so the jump is
-// never decided later than the underrun floor.
-const HOLE_WAIT_SLACK_S = UNDERRUN_FLOOR_S + PUMP_MS / 1000 + 0.25;
+// gives the chunk up as a hole. The pump wakes at that moment (_deadlineIn),
+// so the jump is decided there, and the margin over the underrun floor is
+// for a wake that runs late on a busy main thread (a choice, not a
+// standard's number). It used to include one pump interval (PUMP_MS), as
+// only the timer pump decided, anywhere in the half second after the
+// deadline: a segment that arrived 0.5 s before it played was then kept
+// or given up as a hole by where the ticks fell (tests/player-audio,
+// pause-while-late, lost with the wake and the old margin).
+const HOLE_WAIT_SLACK_S = UNDERRUN_FLOOR_S + 0.25;
 const REJOIN_DEPTH_S = 2;      // and rejoin only with this much decoded again
 // A segment whose bytes cannot be decoded is downloaded again, never decoded
 // again as it is: a decoder given the same bytes fails the same way. At most
@@ -1452,8 +1469,11 @@ export default class SegmentAudioFeed {
             // above if the predecessor lands in time. Decoding it cold at
             // once costs a second decode only then, and has it ready when
             // the wait ends.
-            if (!prev && this._predecessorPending(entry) && !sg.waitEnded
-                && (entry.t - playhead > this._coldDeadlineS() || this._startNeedsFirst(entry, playhead))) continue;
+            if (!prev && this._predecessorPending(entry) && !sg.waitEnded) {
+                const leftS = entry.t - playhead - this._coldDeadlineS();
+                if (leftS > 0) { this._deadlineIn(leftS); continue; }
+                if (this._startNeedsFirst(entry, playhead)) continue;
+            }
             sg.waitEnded = false;
             this._decodeChunk(entry, prev);
             if (this._decoding >= 2) return;
@@ -2181,8 +2201,40 @@ export default class SegmentAudioFeed {
         }
     }
 
+    // ONE PASS OF THE SCHEDULER, and a wake at the earliest moment a decision
+    // it has put off is due. The timer pump (PUMP_MS) and the events (a
+    // fetch or decode landing, a node ending) run it; a decision that waits
+    // for a deadline (a chunk's wait for its predecessor, the junction's
+    // wait for a chunk, a cold chunk's wait for its warm decode) also gives
+    // the moment it ends (_deadlineIn), and the pump runs again then
+    // (_wakeIn), not at the next tick up to PUMP_MS later. The same for the
+    // end of a looping clip, where the clock wraps (_watchClock).
     _pump() {
         if (this.destroyed) return;
+        this._deadlineS = Infinity;
+        this._pumpOnce();
+        if (this.destroyed || this._permanent) return;
+        this._wrapDeadline();
+        if (this._deadlineS < Infinity) this._wakeIn(this._deadlineS * 1000);
+    }
+
+    // A decision put off now is to be taken dS seconds from now (_pump).
+    _deadlineIn(dS) {
+        if (dS > 0 && dS < this._deadlineS) this._deadlineS = dS;
+    }
+
+    // A looping clip wraps where its duration ends: the clock watch runs
+    // then (WRAP_WATCH_S after it), so the new pass is rebuilt at once.
+    // Seen only at the next timer pump, up to PUMP_MS late, the start of the
+    // new pass was lost (tests/player-audio, loop-wrap-between-ticks).
+    _wrapDeadline() {
+        const el = this.getElement();
+        if (!el || !el.loop || el.paused || el.seeking || !(isFinite(el.duration) && el.duration > 0)) return;
+        const rate = el.playbackRate > 0 ? el.playbackRate : 1;
+        this._deadlineIn(Math.max(0, el.duration - el.currentTime) / rate + WRAP_WATCH_S);
+    }
+
+    _pumpOnce() {
         if (this.degraded) {
             // while the breaker is open only the clock is watched: a loop
             // wrap that came and went then is otherwise never seen
@@ -2355,7 +2407,10 @@ export default class SegmentAudioFeed {
             const next = this._decodedNear(this.nextT);
             // a cold chunk whose warm decode is on its way waits for it while
             // there is time (see _ensureDecoded); its landing pumps again
-            if (next && next.cold && this._decodingKey(next.key) && this.nextCtx - now > COLD_DEADLINE_S) break;
+            if (next && next.cold && this._decodingKey(next.key) && this.nextCtx - now > COLD_DEADLINE_S) {
+                this._deadlineIn(this.nextCtx - now - COLD_DEADLINE_S);
+                break;
+            }
             if (next) {
                 // A chunk that starts after the junction leaves the gap silent
                 // and is placed where it belongs. That is a cold decode that
@@ -2443,7 +2498,7 @@ export default class SegmentAudioFeed {
             // be counted as a first decode, and so waited for through the
             // pair decode and the decode alone.
             const retrying = this._retryPendingAt(this.nextT);
-            if (retrying && slack > HOLE_WAIT_SLACK_S) break;
+            if (retrying && slack > HOLE_WAIT_SLACK_S) { this._deadlineIn(slack - HOLE_WAIT_SLACK_S); break; }
             // NOR IS A CHUNK THAT IS STILL BEING FETCHED, while there is time to
             // wait for it. The junction runs up to HORIZON_S ahead of the
             // playhead, so it reaches a chunk long before the chunk is due, and
@@ -2454,7 +2509,7 @@ export default class SegmentAudioFeed {
             // The chunks after it wait for their own predecessors until their
             // own cold deadlines (_ensureDecoded), so they are ready if it
             // never lands.
-            if (this._fetchPendingAt(this.nextT) && slack > HOLE_WAIT_SLACK_S) break;
+            if (this._fetchPendingAt(this.nextT) && slack > HOLE_WAIT_SLACK_S) { this._deadlineIn(slack - HOLE_WAIT_SLACK_S); break; }
             // hole handling: if a later chunk exists, jump the junction to it
             // (time-addressed silence exactly spanning the hole); never butt-
             // chain across a hole or all later audio slides off sync
@@ -2491,7 +2546,8 @@ export default class SegmentAudioFeed {
             // (tests/player-audio, two-late-in-time).
             if (pending) {
                 pending.seg.waitEnded = true;
-                if (slack > HOLE_WAIT_SLACK_S || retrying) break;
+                if (slack > HOLE_WAIT_SLACK_S) { this._deadlineIn(slack - HOLE_WAIT_SLACK_S); break; }
+                if (retrying) break;
                 later = pending;
             } else if (inFlight !== null) {
                 if (retrying) break;
