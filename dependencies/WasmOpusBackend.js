@@ -402,10 +402,14 @@ const PREROLL_SMP = 19200;
 // discarded from its front. The caller passes the predecessor's bytes
 // whenever it has them, and the decoder pre-rolls on them instead; a cold
 // decode is left for a predecessor that was lost or damaged, or not yet in
-// when the segment had to be decoded. With no earlier packets to pre-roll on,
-// the segment's own first samples are the pre-roll, and RFC 7845 section 4.6
-// asks for that output to be discarded ("start decoding (and discarding the
-// output) at least 3840 samples (80 ms) prior to the seek target"). They are
+// when the segment had to be decoded, and for a start, join or seek far
+// enough into the segment that the feed does not fetch the predecessor at
+// all, since the discarded front then lies before what is played
+// (SegmentAudioFeed.js, _sfEnsure). With no earlier packets to pre-roll on,
+// the segment's own first samples are the pre-roll. RFC 7845 section 4.6 is
+// written for seeking in Ogg ("start decoding (and discarding the output) at
+// least 3840 samples (80 ms) prior to the seek target"); here the first
+// sample after the discard is taken as the seek target. The samples are
 // replaced with silence rather than cut, so the chunk keeps its place and its
 // length: the feed finds decoded chunks by their start, and fades in where
 // the silence ends. How much: the RFC's 3840 is a minimum, and on this

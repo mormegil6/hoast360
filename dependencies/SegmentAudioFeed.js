@@ -80,11 +80,12 @@ const COLD_DEADLINE_S = 0.5;
 const FREEZE_S = 0.9;        // element clock unchanged this long while running: a stall
 // A cold decode in the middle of the stream (no predecessor to be had) is
 // silent for its first COLD_DISCARD_SMP samples at 48 kHz, the unconverged
-// output RFC 7845 section 4.6 says to discard (WasmOpusBackend.js gives the
-// measurement), and then fades in from silence over this long, so the sound
-// does not start on a step. A choice, not a standard's number: a raised
-// cosine this short is a declick, and costs almost nothing of the converged
-// sound after it.
+// output, discarded as RFC 7845 section 4.6 has a decoder discard its
+// pre-roll before a seek target (WasmOpusBackend.js gives the measurement
+// and how the rule is applied here), and then fades in from silence over
+// this long, so the sound does not start on a step. A choice, not a
+// standard's number: a raised cosine this short is a declick, and costs
+// almost nothing of the converged sound after it.
 const COLD_FADE_S = 0.010;
 // crossfade span at junctions, in samples: a warm decode makes the overlapped
 // content of consecutive decodes identical, so a linear fade pair sums to 1.0
@@ -1278,11 +1279,12 @@ export default class SegmentAudioFeed {
         // chunk for its front to be played, see _sfEnsure) starts from an
         // unconverged decoder, whose first frames can be far too loud (see
         // _ensureDecoded). Its first silencedSmp samples are
-        // that unconverged output, the pre-roll RFC 7845 section 4.6 says to
-        // decode and discard (COLD_DISCARD_SMP): the WASM backend has already
-        // silenced them, and on the decodeAudioData route they are silenced
-        // here. The sound then fades in from that silence over COLD_FADE_S,
-        // on output that has converged. The stream's real start is exempt:
+        // that unconverged output, treated as the pre-roll RFC 7845 section
+        // 4.6 says to decode and discard before a seek target, with the
+        // first sample after them as the target (COLD_DISCARD_SMP): the WASM
+        // backend has already silenced them, and on the decodeAudioData
+        // route they are silenced here. The sound then fades in from that
+        // silence over COLD_FADE_S, on output that has converged. The stream's real start is exempt:
         // there the encoder started cold too, so the decode is exact and
         // nothing is silenced.
         const cold = !prev && entry.t >= JOIN_TOL_S;
@@ -1616,7 +1618,8 @@ export default class SegmentAudioFeed {
             // Never jump over a chunk that is in the ring but not decoded yet:
             // the jump would leave it behind the junction and it would never
             // play. Its wait for a warm predecessor ends here, so it decodes
-            // now (cold, with the fade-in). With time to spare the junction
+            // now, cold: its front is discarded and the sound fades in after
+            // it (_storeDecoded). With time to spare the junction
             // waits for it; without, it jumps onto it, and _decodePendingAt
             // holds it there until the decode lands.
             //
