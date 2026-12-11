@@ -38,10 +38,17 @@
 // cannot be read, more refused packets than are concealed, a decode shorter
 // than the packets): with predecessor set too, on prevBytes (see _preroll),
 // otherwise on curBytes. Decoding the same bytes again gives the same
-// result, so the feed downloads them again instead. Any other rejection is
-// the decoder's own (one that would not load, build or reset in time, or a
-// decode that did not finish, see DECODE_TIMEOUT_MS), and the same bytes
-// may decode on another try.
+// result, so the feed downloads them again instead. A rejection whose error
+// has init set failed on initBytes, which cannot be read (parseInit): no
+// segment can be decoded with them, whatever its own bytes, so the feed
+// gives the segment up without downloading it again, and a decoder that
+// cannot decode anything hands the sound over to the element after its
+// strikes. The init is not downloaded again: the feed takes a different
+// init on a representation for an encoder restart (SegmentAudioFeed.js,
+// _onFrag), so a copy that differs from the damaged one would start a new
+// timeline. Any other rejection is the decoder's own (one that would not
+// load, build or reset in time, or a decode that did not finish, see
+// DECODE_TIMEOUT_MS), and the same bytes may decode on another try.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -462,6 +469,12 @@ function damaged(e) {
     return e;
 }
 
+// Marks an error as one in the init segment (see CONTRACT).
+function unreadableInit(e) {
+    if (e && typeof e === 'object') e.init = true;
+    return e;
+}
+
 export class WasmOpusBackend {
     constructor() {
         this._dec = null;       // one decoder, kept while segments come in order
@@ -479,7 +492,9 @@ export class WasmOpusBackend {
         // to the back of the queue for its decode without them (on a device
         // whose decoder barely outpaces playback, too late to be played;
         // tests/player-audio, damaged-slow-device). It is decoded without
-        // them at once instead, as the caller would have asked next.
+        // them at once instead, as the caller would have asked next. Init
+        // segments that failed to parse are kept here too, and refused
+        // unread.
         this._damaged = new WeakSet();
     }
 
@@ -663,8 +678,14 @@ export class WasmOpusBackend {
         // instead of asking (SegmentAudioFeed.js, _refetch).
         if (this._damaged.has(curBytes)) throw damaged(new Error('these bytes have already failed to decode'));
         const prevBytes = prevGiven && !this._damaged.has(prevGiven) ? prevGiven : null;
-        if (!this._info || this._info.bytes !== initBytes)
-            this._info = { bytes: initBytes, info: parseInit(toAb(initBytes)) };
+        if (!this._info || this._info.bytes !== initBytes) {
+            // an init that has failed to parse is refused again unread
+            if (this._damaged.has(initBytes)) throw unreadableInit(new Error('this init segment has already failed to parse'));
+            let info;
+            try { info = parseInit(toAb(initBytes)); }
+            catch (e) { this._damaged.add(initBytes); throw unreadableInit(e); }
+            this._info = { bytes: initBytes, info: info };
+        }
         const info = this._info.info, win = presentWindow(info);
         await this._decoder(info.dops);
         // outside the try below: nothing has been decoded, so the decoder

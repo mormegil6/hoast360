@@ -1348,6 +1348,17 @@ export default class SegmentAudioFeed {
             // of them: those bytes are downloaded again (_refetch below),
             // never decoded again.
             const ownBytes = !!(self.decodeBackend && err && err.damaged && !err.predecessor);
+            // An init segment the WASM backend cannot read (err.init): no
+            // chunk decodes with it, and downloading the chunk again does
+            // not change that, so the chunk is given up at once; the strikes
+            // hand the sound over to the element. Unless the epoch's init
+            // has been replaced meanwhile: then the chunk is decoded with
+            // the new one. (WasmOpusBackend.js CONTRACT says why the init is
+            // not downloaded again.)
+            if (self.decodeBackend && err && err.init) {
+                if (self._initFor(entry.epoch) !== init) self._pump(); else self._giveUp(key);
+                return;
+            }
             // Bytes that have since been replaced (downloaded again by
             // _refetch while this decode waited its turn): the chunk's own,
             // and the failure was theirs, so the chunk gets a decode with the
