@@ -1533,11 +1533,15 @@ export default class SegmentAudioFeed {
             if (next && next.cold && this.inflight.has(next.key) && this.nextCtx - now > COLD_DEADLINE_S) break;
             if (next) {
                 // A chunk that starts after the junction leaves the gap silent
-                // and is placed where it belongs. That is a cold decode, whose
-                // first samples (the Opus pre-skip) the decoder drops, so it
-                // begins 6.5 ms after its segment does. Butting it against the
-                // junction played it that much early, and with it every chunk
-                // chained after it (tests/player-audio, late-in-time).
+                // and is placed where it belongs. That is a cold decode that
+                // presents less than its segment: decodeAudioData may drop
+                // the Opus pre-skip at the start of the file it is given, and
+                // the chunk then begins 6.5 ms after its segment does (the
+                // WASM backend presents a cold decode in the middle of the
+                // stream whole, and places it on its segment). Butting it
+                // against the junction played it that much early, and with it
+                // every chunk chained after it (tests/player-audio,
+                // late-in-time).
                 if (next.t - this.nextT > 0.5 / this.ctx.sampleRate) {
                     this.nextCtx += next.t - this.nextT;
                     this.nextT = next.t;
