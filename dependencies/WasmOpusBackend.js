@@ -29,7 +29,9 @@
 // front of curBytes' part that were decoded as pre-roll and replaced with
 // silence (see COLD_DISCARD_SMP). concealed counts packets libopus refused and
 // that were decoded as lost (see lostPackets). work counts the packets this
-// call decoded, pre-roll included.
+// call decoded, pre-roll included. A rejection whose error has predecessor
+// set failed on prevBytes (see _preroll); any other failed on curBytes or in
+// the decoder itself.
 //
 // ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
 // codec: a segment's first frames come out right only from a decoder that has
@@ -584,15 +586,23 @@ export class WasmOpusBackend {
     // first segment, that is the decode "from the beginning of the stream,
     // applying pre-skip as normal" that RFC 7845 section 4.6 asks for when the
     // pre-roll would reach back past the start. The predecessor has a
-    // successor, so none of its samples is the bitstream's last.
+    // successor, so none of its samples is the bitstream's last. A failure
+    // here is marked as the predecessor's (err.predecessor), so the caller
+    // can tell a predecessor it cannot pre-roll on from a segment it cannot
+    // decode.
     async _preroll(prevBytes, info, win) {
-        const prev = parseSegment(toAb(prevBytes), info.trexDuration);
-        let i = prev.packets.length, n = 0;
-        while (i > 0 && n < PREROLL_SMP + HEAD_SMP) n += opusPacketSamples(prev.packets[--i]);
-        const pcm = await this._run(prev.packets.slice(i), prev.durations.slice(i),
-                                    prev.times.slice(i), info, win, -1);
-        return { packets: prev.packets.length - i,
-                 head: pcm && pcm.map(function (c) { return c.subarray(Math.max(0, c.length - HEAD_SMP)); }) };
+        try {
+            const prev = parseSegment(toAb(prevBytes), info.trexDuration);
+            let i = prev.packets.length, n = 0;
+            while (i > 0 && n < PREROLL_SMP + HEAD_SMP) n += opusPacketSamples(prev.packets[--i]);
+            const pcm = await this._run(prev.packets.slice(i), prev.durations.slice(i),
+                                        prev.times.slice(i), info, win, -1);
+            return { packets: prev.packets.length - i,
+                     head: pcm && pcm.map(function (c) { return c.subarray(Math.max(0, c.length - HEAD_SMP)); }) };
+        } catch (e) {
+            if (e && typeof e === 'object') e.predecessor = true;
+            throw e;
+        }
     }
 
     async _decodePcm(initBytes, prevBytes, curBytes, last) {

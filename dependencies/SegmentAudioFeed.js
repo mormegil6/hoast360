@@ -1164,11 +1164,18 @@ export default class SegmentAudioFeed {
             // stops short is rejected above; the WASM backend reads the
             // predecessor's last packets after a discontinuity, and throws on
             // a segment it cannot parse, a packet it cannot count, or more
-            // refused packets than it conceals), so it is tried once more
-            // alone; if that works, the predecessor was the bad one. A chunk
-            // that fails alone gets one retry and is then given up for good,
-            // and the junction steps over it as a hole. It used to be
-            // re-decoded on every pump, and the failures of it and of its
+            // refused packets than it conceals). When the predecessor may be
+            // what failed, the chunk is tried once more alone; if that works,
+            // the predecessor was the bad one. decodeAudioData cannot say
+            // which half it could not read, so there that is every failure;
+            // the WASM backend marks a failure in the predecessor
+            // (err.predecessor), and any other failure (this chunk's own
+            // bytes, or a decoder that timed out) is retried with the
+            // predecessor still in front: a chunk is not decoded cold while
+            // its predecessor's bytes are good, since a cold decode loses its
+            // front (_storeDecoded). A chunk that fails gets one retry and is
+            // then given up for good, and the junction steps over it as a
+            // hole. It used to be re-decoded on every pump, and the failures of it and of its
             // successor's pair decodes added up to the three strikes that
             // turn the whole feed off: one damaged segment silenced the rest
             // of the session (tests/player-audio, damaged-segment).
@@ -1177,7 +1184,9 @@ export default class SegmentAudioFeed {
             // timer pump: three attempts half a second apart cost a seek back
             // over a damaged segment its whole first chunk
             // (tests/player-audio, chromium-damaged-seek-back).
-            if (prev) { self._noPrev.add(key); self._pump(); return; }
+            if (prev && (!self.decodeBackend || (err && err.predecessor))) {
+                self._noPrev.add(key); self._pump(); return;
+            }
             if (!self.retried.has(key)) { self.retried.add(key); self._pump(); return; }
             // A strike the restart guard drops does not settle the chunk: it
             // is tried again on a later timer pump (not at once, which would
@@ -1579,6 +1588,12 @@ export default class SegmentAudioFeed {
             // failed once is not waited for, so a bad chunk cannot hold the
             // chain for ever.
             if (this._decodePendingAt(this.nextT)) break;
+            const slack = this.nextCtx - now;
+            // Its retry, once the first decode has failed, is waited for while
+            // there is time, as a fetch is below: the chain is held only as
+            // long as the junction could wait anyway. A retry that lands in
+            // time plays whole (tests/player-audio, bursts-decoder-hiccup).
+            if (this._retryPendingAt(this.nextT) && slack > HOLE_WAIT_SLACK_S) break;
             // NOR IS A CHUNK THAT IS STILL BEING FETCHED, while there is time to
             // wait for it. The junction runs up to HORIZON_S ahead of the
             // playhead, so it reaches a chunk long before the chunk is due, and
@@ -1586,7 +1601,6 @@ export default class SegmentAudioFeed {
             // given up as a hole: one slow segment at the start of a VOD clip
             // became 2 s of silence although it arrived 4 s before it played
             // (measured in Chromium on the WASM feed, segment held 1.5 s).
-            const slack = this.nextCtx - now;
             // The chunks after it wait for their own predecessors until their
             // own cold deadlines (_ensureDecoded), so they are ready if it
             // never lands.
@@ -1669,6 +1683,18 @@ export default class SegmentAudioFeed {
             const key = this._key(entry.epoch, entry.t);
             if (this.decoded.has(key) || this.retried.has(key)) continue;
             return true;
+        }
+        return false;
+    }
+
+    // True when a chunk at mediaT whose first decode failed is being decoded
+    // again.
+    _retryPendingAt(mediaT) {
+        for (let i = 0; i < this.ring.length; i++) {
+            const entry = this.ring[i];
+            if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
+            const key = this._key(entry.epoch, entry.t);
+            if (this.retried.has(key) && this.inflight.has(key) && !this.decoded.has(key)) return true;
         }
         return false;
     }
