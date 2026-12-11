@@ -159,7 +159,9 @@ const NATIVE_DECODE_TIMEOUT_MS = 10000;
 // soon because the commonest cause, a decoder that died, is rebuilt on the
 // next call (WasmOpusBackend.js drops a decoder that failed), and the cap
 // keeps a feed that cannot decode at all (a platform without the codec, an
-// unreadable init) to one segment downloaded and decoded every half minute.
+// unreadable init) to one segment downloaded every half minute, decoded
+// once, or twice when it fails behind a predecessor that may be the damaged
+// one (_probeDecode).
 const PROBE_FIRST_S = 2;
 const PROBE_MAX_S = 30;
 // A probe's target lies this far past the playhead, plus two decodes as this
@@ -3059,6 +3061,18 @@ export default class SegmentAudioFeed {
     // decodes to a buffer the scheduler can place: the stream's channel
     // count, and at least as long as the segment less the share a pair
     // decode on the decodeAudioData route may stop short by (see there).
+    //
+    // A PROBE IS JUDGED ON ITS OWN CHUNK. The predecessor in front of it is
+    // often one nobody has decoded: on the Chromium route dash.js goes on
+    // loading audio while the sound is handed over. When the pair fails in
+    // a way that may be the predecessor's (any failure of a decodeAudioData
+    // pair, which does not say which half it could not read, or
+    // err.predecessor from the WASM backend), the chunk is decoded once
+    // more alone, as _decodeChunk does, and the probe is judged on that.
+    // Before, a damaged predecessor failed a probe whose own segment was
+    // good, and the sound stayed on the element path for another backoff
+    // period, up to PROBE_MAX_S (tests/player-audio,
+    // chromium-outage-ends-before-probe).
     _probeDecode(entry) {
         if (!entry) throw new Error('no new bytes to probe with');
         const key = this._key(entry.epoch, entry.t);
@@ -3067,7 +3081,19 @@ export default class SegmentAudioFeed {
         if (!init) throw new Error('no audio init');
         if (this._initUnreadable(init)) throw new Error('the audio init cannot be read');
         const i = this.ring.indexOf(entry);
-        const prev = i >= 0 ? this._contiguousPrev(i) : null;
+        const prev = i >= 0 && !this._noPrev.has(key) ? this._contiguousPrev(i) : null;
+        const self = this;
+        return this._probeDecodeWith(entry, key, init, prev).catch(function (err) {
+            if (!prev || self.destroyed || self._entryFor(key) !== entry
+                || (self.decodeBackend && !(err && err.predecessor))) throw err;
+            console.warn('SegmentAudioFeed: the probe failed behind its predecessor ('
+                + ((err && (err.message || err.name)) || err) + '); decoding it alone');
+            self._noPrev.add(key);
+            return self._probeDecodeWith(entry, key, init, null);
+        });
+    }
+
+    _probeDecodeWith(entry, key, init, prev) {
         const self = this;
         const startedAt = performance.now();
         this.inflight.add(key);
