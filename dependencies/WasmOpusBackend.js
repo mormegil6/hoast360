@@ -16,13 +16,32 @@
 // issue #129) and silently decoded 16 channels as stereo, which is why this
 // backend once built the decoder from source.
 //
-// CONTRACT. decode(ctx, initBytes, prevBytes, curBytes) resolves to an
-// AudioBuffer holding the decoded samples of prev+cur (prev may be null),
-// with the Opus pre-skip dropped at the decode start - byte-for-byte the
-// shape ctx.decodeAudioData produces for the concatenated init+prev+cur
-// file, which is what SegmentAudioFeed._storeDecoded's trim math assumes.
-// The buffer is at the STREAM's rate (48 kHz), not the context's; the source
-// nodes resample on playout, and _storeDecoded reads ab.sampleRate.
+// CONTRACT. decode(ctx, initBytes, prevBytes, curBytes) resolves to
+// { buffer, headSmp, work }. buffer is an AudioBuffer at the STREAM's rate
+// (48 kHz), not the context's; the source nodes resample on playout, and
+// _storeDecoded reads its sampleRate. It holds the samples curBytes decodes
+// to, preceded, when prevBytes is given, by headSmp samples of the
+// predecessor's own tail: the feed crossfades its junctions over those. The
+// library drops the OpusHead pre-skip after every decoder start (see
+// _decoder): at the stream's start that is the trim the stream needs, after a
+// discontinuity it falls inside the discarded pre-roll, and a cold start in
+// the middle of the stream loses those samples. work counts the packets this
+// call decoded, pre-roll included.
+//
+// ONE DECODER, KEPT ACROSS SEGMENTS DECODED IN ORDER. Opus is a predictive
+// codec: a segment's first frames come out right only from a decoder that has
+// decoded what came before them. When curBytes follows exactly the segment the
+// previous call decoded (prevBytes is that same object), the decoder simply
+// goes on, and every packet is decoded once, as in one pass over the stream.
+// After a discontinuity (a seek, a hole, a re-decode, a segment decoded out of
+// order) the decoder starts fresh and decodes the predecessor's last packets
+// first, discarding their output, as RFC 7845 section 4.6 asks: "When seeking
+// within an Ogg Opus stream, an implementation SHOULD start decoding (and
+// discarding the output) at least 3840 samples (80 ms) prior to the seek
+// target in order to ensure that the output audio is correct by the time it
+// reaches the seek target." Without prevBytes the decoder starts fresh on
+// curBytes, which is exact at the stream's start; anywhere else its first
+// output has not converged, which the feed's cold fade is for.
 
 // The decoder bundle is NOT imported through the build. It embeds its WASM
 // as a yEnc-encoded string, and any re-encoding pass - babel transcoding,
@@ -182,13 +201,53 @@ export function parseDops(ab) {
     throw new Error('no dOps in init segment');
 }
 
+// Samples at 48 kHz that one Opus packet decodes to, from its TOC byte
+// (RFC 6716 section 3.1, Table 2, and 3.2.5 for code 3). In a multistream
+// sample every stream's packet has the same duration (Encapsulation of Opus
+// in ISOBMFF 4.3.3), so the first stream's TOC, which is the sample's first
+// byte in either framing (RFC 6716 Appendix B), decides.
+export function opusPacketSamples(pkt) {
+    if (!pkt.length) throw new Error('empty Opus packet');
+    const toc = pkt[0], config = toc >> 3, code = toc & 3;
+    // frame size in units of 2.5 ms (120 samples)
+    const unit = config < 12 ? [4, 8, 16, 24][config & 3]
+        : config < 16 ? [4, 8][config & 1]
+        : [1, 2, 4, 8][config & 3];
+    let frames = code === 0 ? 1 : code === 3 ? 0 : 2;
+    if (code === 3) {
+        if (pkt.length < 2) throw new Error('code 3 Opus packet without a frame count');
+        frames = pkt[1] & 0x3F;
+        if (!frames) throw new Error('code 3 Opus packet with no frames');
+    }
+    const n = frames * unit * 120;
+    if (n > 5760) throw new Error('Opus packet longer than 120 ms');
+    return n;
+}
+
 // ---- the backend -----------------------------------------------------------
+
+// Pre-roll after a discontinuity, in samples at 48 kHz. RFC 7845 section 4.6
+// asks for "at least 3840 samples (80 ms)". On this stream's material that is
+// not enough to make the output correct: measured on 16-channel segments at
+// 96 kb/s per channel (2026-12-11, through this decoder, against one pass over
+// the stream), 80 ms of pre-roll still left a largest error of 5.9e-2 on the
+// test fixture's gated tones and 1.3e-2 on the real "directions" clip, 160 ms
+// 4.1e-3 and 8.4e-4, 400 ms 5.1e-7 and 2.7e-7; the output was identical from
+// 500 ms on the fixture and from 800 ms on the clip. 400 ms keeps the error
+// under 1e-6 for about a fifth of one 2 s segment's decode, paid only after a
+// discontinuity.
+const PREROLL_SMP = 19200;
+// The predecessor's tail returned ahead of each segment, for the feed's
+// junction crossfade (XF_SMP in SegmentAudioFeed.js, which must not exceed it).
+export const HEAD_SMP = 960;
 
 export class WasmOpusBackend {
     constructor() {
-        this._dec = null;       // one decoder, re-instantiated per call
+        this._dec = null;       // one decoder, kept while segments come in order
         this._cfgKey = null;
-        this._queue = Promise.resolve();  // decodeFrames is stateful; serialize
+        this._fresh = false;    // the decoder has decoded nothing since it was built or reset
+        this._last = null;      // { bytes, head }: the segment the decoder state follows, and its tail
+        this._queue = Promise.resolve();  // the decoder is stateful; serialize
         this._destroyed = false;
     }
 
@@ -209,7 +268,6 @@ export class WasmOpusBackend {
         ]).finally(function () { if (timer) clearTimeout(timer); });
     }
 
-    // Matches ctx.decodeAudioData(concat(init, prev?, cur)) for Opus-in-fMP4.
     decode(ctx, initBytes, prevBytes, curBytes) {
         const self = this;
         // chain unconditionally: a rejected call must not wedge the queue
@@ -218,85 +276,137 @@ export class WasmOpusBackend {
         });
         // Chain the NEXT call on completion only - never on the value. A
         // plain `run.catch(...)` resolves WITH the pcm, pinning the last
-        // decode's channelData (about 12 MB for a 4 s 16-channel pair) for as
-        // long as the backend lives.
+        // decode's channelData (about 6 MB for a 2 s 16-channel segment) for
+        // as long as the backend lives.
         this._queue = run.then(function () { /* drop value */ }, function () { /* next call proceeds */ });
         return run.then(function (pcm) {
-            const out = ctx.createBuffer(pcm.channelData.length,
-                                         pcm.channelData[0].length, pcm.sampleRate);
+            const out = ctx.createBuffer(pcm.channelData.length, pcm.channelData[0].length, 48000);
             for (let c = 0; c < pcm.channelData.length; c++)
                 out.copyToChannel(pcm.channelData[c], c, 0);
-            return out;
+            return { buffer: out, headSmp: pcm.headSmp, work: pcm.work };
         });
     }
 
-    async _decodePcm(initBytes, prevBytes, curBytes) {
-        const cfg = parseDops(initBytes.buffer.slice(
-            initBytes.byteOffset, initBytes.byteOffset + initBytes.byteLength));
+    async _decoder(cfg) {
         const key = JSON.stringify(cfg);
         if (this._destroyed) throw new Error('backend destroyed');
-        if (!this._dec || this._cfgKey !== key) {
-            const OpusDecoderLib = await this._withTimeout(loadDecoderLib(), 15000, 'decoder library load');
-            if (this._dec) { try { this._dec.free(); } catch (e) { /* replaced */ } }
-            this._dec = null; this._cfgKey = null;
-            // OFF THE MAIN THREAD. The main-thread decoder competes with
-            // video decode, HRIR loading and the page for the same thread,
-            // which on Safari showed as choppy video and a long stretch of
-            // placeholder-filter audio at startup (2026-08-25). The worker
-            // variant has the identical API and moves ~40 % of a core off the
-            // thread that paints. Falls back if Workers are unavailable.
-            // Browser only: node harnesses have no DOM Worker, and testing the
-            // decode CONTRACT does not need one - correctness is identical, the
-            // worker only changes which thread pays.
-            const inBrowser = typeof document !== 'undefined' && typeof Worker === 'function';
-            const Ctor = (inBrowser && OpusDecoderLib.OpusDecoderWebWorker)
-                || OpusDecoderLib.OpusDecoder;
-            this._threaded = Ctor === OpusDecoderLib.OpusDecoderWebWorker;
-            const dec = new Ctor({
-                preSkip: cfg.preSkip, channels: cfg.ch, streamCount: cfg.streams,
-                coupledStreamCount: cfg.coupled, channelMappingTable: cfg.map,
-            });
-            try {
-                await this._withTimeout(dec.ready, 10000, 'decoder instantiation');
-            } catch (e) {
-                try { dec.free(); } catch (e2) { /* never became usable */ }
-                throw e;   // rejects THIS decode; the next call rebuilds cleanly
-            }
-            // key set only after a decoder that actually came up: setting it
-            // before the await could leave a matching key pointing at a freed
-            // or half-built decoder that a later call would then reset()
-            this._dec = dec; this._cfgKey = key;
-        } else {
-            // fresh state per call, so this decode cannot inherit the previous
-            // call's convergence: that is the decodeAudioData contract the
-            // feed's pair-decode warm-up is built on. NOTE this bundle's
-            // reset() is free()+init - a full WASM re-instantiation - so it
-            // needs the same timeout as construction.
-            try {
-                await this._withTimeout(this._dec.reset(), 10000, 'decoder reset');
-            } catch (e) {
-                try { this._dec.free(); } catch (e2) { /* already broken */ }
-                this._dec = null; this._cfgKey = null;
-                throw e;
-            }
+        if (this._dec && this._cfgKey === key) return this._dec;
+        const OpusDecoderLib = await this._withTimeout(loadDecoderLib(), 15000, 'decoder library load');
+        if (this._dec) { try { this._dec.free(); } catch (e) { /* replaced */ } }
+        this._dec = null; this._cfgKey = null; this._last = null;
+        // OFF THE MAIN THREAD. The main-thread decoder competes with
+        // video decode, HRIR loading and the page for the same thread,
+        // which on Safari showed as choppy video and a long stretch of
+        // placeholder-filter audio at startup (2026-08-25). The worker
+        // variant has the identical API and moves ~40 % of a core off the
+        // thread that paints. Falls back if Workers are unavailable.
+        // Browser only: node harnesses have no DOM Worker, and testing the
+        // decode CONTRACT does not need one - correctness is identical, the
+        // worker only changes which thread pays.
+        const inBrowser = typeof document !== 'undefined' && typeof Worker === 'function';
+        const Ctor = (inBrowser && OpusDecoderLib.OpusDecoderWebWorker)
+            || OpusDecoderLib.OpusDecoder;
+        this._threaded = Ctor === OpusDecoderLib.OpusDecoderWebWorker;
+        // The library drops preSkip samples at the start of its output after
+        // every start and reset (see CONTRACT).
+        const dec = new Ctor({
+            preSkip: cfg.preSkip, channels: cfg.ch, streamCount: cfg.streams,
+            coupledStreamCount: cfg.coupled, channelMappingTable: cfg.map,
+        });
+        try {
+            await this._withTimeout(dec.ready, 10000, 'decoder instantiation');
+        } catch (e) {
+            try { dec.free(); } catch (e2) { /* never became usable */ }
+            throw e;   // rejects THIS decode; the next call rebuilds cleanly
         }
-        const parts = [];
-        if (prevBytes) parts.push(extractPackets(toAb(prevBytes)));
-        parts.push(extractPackets(toAb(curBytes)));
-        const packets = parts.length === 2 ? parts[0].concat(parts[1]) : parts[0];
+        // key set only after a decoder that actually came up: setting it
+        // before the await could leave a matching key pointing at a freed
+        // or half-built decoder that a later call would then reset()
+        this._dec = dec; this._cfgKey = key; this._fresh = true;
+        return dec;
+    }
+
+    // A decoder with no history. This bundle's reset() is free()+init, a
+    // fresh WASM instance, so it needs the same timeout as construction.
+    async _restart() {
+        if (this._fresh) return;
+        try {
+            await this._withTimeout(this._dec.reset(), 10000, 'decoder reset');
+        } catch (e) {
+            try { this._dec.free(); } catch (e2) { /* already broken */ }
+            this._dec = null; this._cfgKey = null;
+            throw e;
+        }
+        this._fresh = true;
+    }
+
+    // Decode packets with the decoder as it stands.
+    async _run(packets) {
+        if (!packets.length) return null;
+        this._fresh = false;
         const r = await this._dec.decodeFrames(packets);
-        // NOTE: opus-decoder applies the constructor preSkip itself, dropping
-        // those samples from the start of the decode - the same stream-start
-        // trim decodeAudioData performs. Checked against ffmpeg's libopus by
-        // the ambisonic-box repo's tests/player-audio, which plays the feed
-        // through this backend and compares every sample with a continuous
-        // ffmpeg decode.
-        return { channelData: r.channelData, sampleRate: r.sampleRate };
+        return r.channelData;
+    }
+
+    // After a discontinuity: decode enough of the predecessor's last packets
+    // to cover the pre-roll and the head, and return only the head. A
+    // predecessor shorter than that is decoded whole; if it is the stream's
+    // first segment, that is the decode "from the beginning of the stream,
+    // applying pre-skip as normal" that RFC 7845 section 4.6 asks for when the
+    // pre-roll would reach back past the start.
+    async _preroll(prevBytes) {
+        const prev = extractPackets(toAb(prevBytes));
+        let i = prev.length, n = 0;
+        while (i > 0 && n < PREROLL_SMP + HEAD_SMP) n += opusPacketSamples(prev[--i]);
+        const pcm = await this._run(prev.slice(i));
+        return { packets: prev.length - i,
+                 head: pcm && pcm.map(function (c) { return c.subarray(Math.max(0, c.length - HEAD_SMP)); }) };
+    }
+
+    async _decodePcm(initBytes, prevBytes, curBytes) {
+        const cfg = parseDops(toAb(initBytes));
+        await this._decoder(cfg);
+        const cur = extractPackets(toAb(curBytes));
+        let head = null, work = 0;
+        try {
+            if (prevBytes && this._last && this._last.bytes === prevBytes) {
+                // in order: the decoder's state is the end of prevBytes
+                head = this._last.head;
+            } else {
+                this._last = null;
+                await this._restart();
+                if (prevBytes) {
+                    const p = await this._preroll(prevBytes);
+                    work += p.packets; head = p.head;
+                }
+            }
+            const body = await this._run(cur);
+            work += cur.length;
+            const headLen = head ? head[0].length : 0, bodyLen = body ? body[0].length : 0;
+            if (headLen + bodyLen === 0) throw new Error('segment decoded to no samples');
+            const channelData = [];
+            for (let c = 0; c < cfg.ch; c++) {
+                const o = new Float32Array(headLen + bodyLen);
+                if (headLen) o.set(head[c], 0);
+                if (bodyLen) o.set(body[c], headLen);
+                channelData.push(o);
+            }
+            this._last = {
+                bytes: curBytes,
+                head: channelData.map(function (c) { return c.slice(Math.max(0, c.length - HEAD_SMP)); }),
+            };
+            return { channelData: channelData, headSmp: headLen,
+                     work: { packets: work, segmentPackets: cur.length } };
+        } catch (e) {
+            // the decoder's state is no longer that of any whole segment
+            this._last = null;
+            throw e;
+        }
     }
 
     destroy() {
         this._destroyed = true;
-        const d = this._dec; this._dec = null; this._cfgKey = null;
+        const d = this._dec; this._dec = null; this._cfgKey = null; this._last = null;
         if (d) this._queue = this._queue.then(function () { try { d.free(); } catch (e) { /* gone */ } });
     }
 }

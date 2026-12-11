@@ -80,10 +80,14 @@ const FREEZE_S = 0.9;        // element clock unchanged this long while running:
 // Opus needs this much decoded audio after a cold start before its output is
 // trustworthy (RFC 7845 section 4.6: at least 3840 samples at 48 kHz)
 const OPUS_PREROLL_S = 0.080;
-// crossfade span at junctions, in samples: pair-decode makes the overlapped
+// crossfade span at junctions, in samples: a warm decode makes the overlapped
 // content of consecutive decodes identical, so a linear fade pair sums to 1.0
-// exactly and the join is immune to engine start()-time quantization (real
-// Safari rounds to 128-sample quanta; butt joints there tick every 2 s).
+// and the join is immune to engine start()-time quantization (real Safari
+// rounds to 128-sample quanta; butt joints there tick every 2 s). The WASM
+// backend returns the very samples it decoded for the predecessor, or after a
+// discontinuity a decode of them measured within 1e-6 of those;
+// decodeAudioData decodes the whole pair. No larger than the backend's
+// HEAD_SMP.
 const XF_SMP = 256;
 // live MPD refresh: reread when the horizon nears the snapshot's last known
 // segment, rate-limited so a stalled edge cannot spin
@@ -1033,8 +1037,10 @@ export default class SegmentAudioFeed {
 
     // previous contiguous segment in the same epoch, the one that warms the
     // Opus decoder so this segment's first samples come from a converged
-    // state (pair-decode). Not one that has failed to decode: it would fail
-    // this decode too.
+    // state: the WASM backend goes on from it when it was the last segment
+    // decoded, or pre-rolls on its last packets; decodeAudioData decodes it
+    // whole in front of this one. Not one that has failed to decode: it
+    // would fail this decode too.
     _contiguousPrev(ringIndex) {
         const entry = this.ring[ringIndex];
         for (let i = ringIndex - 1; i >= 0; i--) {
@@ -1067,24 +1073,35 @@ export default class SegmentAudioFeed {
         const startedAt = performance.now();
         let decoded;
         if (this.decodeBackend) {
-            // same contract as decodeAudioData over the concatenated file;
-            // the backend takes the parts unconcatenated
+            // The WASM backend keeps one decoder across segments decoded in
+            // order and pre-rolls after a discontinuity (see its CONTRACT):
+            // what comes back is this chunk's samples behind a short head of
+            // the predecessor's tail.
             decoded = this.decodeBackend.decode(this.ctx, init.bytes,
                                                 prev ? prev.bytes : null, entry.bytes);
         } else {
+            // decodeAudioData keeps no decoder state between calls and takes
+            // only a whole file, so the predecessor that warms the decoder is
+            // decoded with this chunk in one file, all of it: a shorter
+            // pre-roll would need the segment re-muxed, or a stateful
+            // decoder (WebCodecs AudioDecoder).
             const parts = prev ? [init.bytes, prev.bytes, entry.bytes] : [init.bytes, entry.bytes];
             let len = 0; parts.forEach(function (p) { len += p.byteLength; });
             const buf = new Uint8Array(len);
             let o = 0; parts.forEach(function (p) { buf.set(p, o); o += p.byteLength; });
-            decoded = this.ctx.decodeAudioData(buf.buffer);
+            decoded = this.ctx.decodeAudioData(buf.buffer).then(function (ab) {
+                // A pair decode must cover both halves. decodeAudioData can
+                // read the predecessor and stop at a damaged second half
+                // without failing, and tail-anchoring that output would
+                // replay the predecessor in this chunk's slot. (The WASM
+                // backend returns only a short head of the predecessor, so
+                // this check does not apply to it.)
+                if (prev && ab && ab.length < Math.round((prev.dur + 0.5 * entry.dur) * (ab.sampleRate || self.ctx.sampleRate)))
+                    throw new Error('pair decode stopped short (' + ab.length + ' samples)');
+                return { buffer: ab };
+            });
         }
-        decoded.then(function (ab) {
-            // A pair decode must cover both halves. decodeAudioData can read
-            // the predecessor and stop at a damaged second half without
-            // failing, and tail-anchoring that output would replay the
-            // predecessor in this chunk's slot. (The WASM backend throws.)
-            if (prev && ab && ab.length < Math.round((prev.dur + 0.5 * entry.dur) * (ab.sampleRate || self.ctx.sampleRate)))
-                throw new Error('pair decode stopped short (' + ab.length + ' samples)');
+        decoded.then(function (r) {
             self.inflight.delete(key);
             if (self.destroyed || self.degraded) return;
             // the time a decode took, queueing behind another included,
@@ -1094,7 +1111,7 @@ export default class SegmentAudioFeed {
             self.strikes = [];
             if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) return;
             self.counters.decodes++;
-            self._storeDecoded(entry, prev, init, ab, key);
+            self._storeDecoded(entry, prev, init, r.buffer, key);
             self._pump();
         }).catch(function (err) {
             self.inflight.delete(key);
@@ -1104,11 +1121,13 @@ export default class SegmentAudioFeed {
             // is the whole diagnosis and was invisible here until 2026-08-25
             if (self.counters.decodeFails <= 3)
                 console.warn('SegmentAudioFeed: decode failed:', (err && (err.message || err.name)) || err);
-            // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. A pair
-            // decode fails when either half is bad (the WASM backend throws on
-            // either; a decodeAudioData result that stops short is rejected
-            // above), so it is tried once more alone; if that works, the
-            // predecessor was the bad one. A chunk
+            // A DAMAGED SEGMENT COSTS ITS OWN SPAN AND NOTHING ELSE. A decode
+            // with a predecessor fails when any part of it that is read is bad
+            // (decodeAudioData reads the whole predecessor, and a result that
+            // stops short is rejected above; the WASM backend reads the
+            // predecessor's last packets after a discontinuity, and throws on
+            // a segment it cannot parse), so it is tried once more alone; if
+            // that works, the predecessor was the bad one. A chunk
             // that fails alone gets one retry and is then given up for good,
             // and the junction steps over it as a hole. It used to be
             // re-decoded on every pump, and the failures of it and of its
@@ -1157,14 +1176,16 @@ export default class SegmentAudioFeed {
         let tEff = entry.t;
         let span;
         if (prev) {
-            // TAIL-ANCHORED: the pair decode ends exactly at this chunk's end,
-            // so the junction sits entry.dur before that end - independent of
-            // how long the decoded prev actually was. The earlier form placed
-            // it prevDur from the FRONT, and prev.dur understates by the
-            // pre-skip for a VOD's first chunk, an error that then propagated
-            // through every later junction (~6 ms of misplaced content per
-            // join: the metronomic VOD click, 2026-08-25). Live was immune
-            // only because a mid-stream first chunk loses nothing.
+            // TAIL-ANCHORED: the decode ends exactly at this chunk's end, so
+            // the junction sits entry.dur before that end - independent of
+            // how much of prev came back in front of it (all of it from
+            // decodeAudioData, a short head from the WASM backend). The
+            // earlier form placed it prevDur from the FRONT, and prev.dur
+            // understates by the pre-skip for a VOD's first chunk, an error
+            // that then propagated through every later junction (~6 ms of
+            // misplaced content per join: the metronomic VOD click,
+            // 2026-08-25). Live was immune only because a mid-stream first
+            // chunk loses nothing.
             // NOT frame-snapped: the stream-start pre-skip shifts every frame
             // boundary off the nominal 20 ms grid, so snapping the junction
             // re-introduces the exact misplacement tail-anchoring removes.
