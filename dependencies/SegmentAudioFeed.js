@@ -1071,10 +1071,24 @@ export default class SegmentAudioFeed {
         // predecessor of a start or seek target took a decode slot the
         // target needed (tests/player-audio,
         // bursts-seek-slow-predecessor-long-settle).
+        // Nor, while no run is playing and the picture moves, one that will
+        // have ended before a decode started now lands (_decodeCostS, the
+        // recent time from asking to landing): a start can only bind to a
+        // chunk still ahead of the playhead, so such a decode is wasted, and
+        // on a device whose decoder barely outpaces playback each wasted
+        // decode leaves the decoder further behind. One damaged segment near
+        // the start, downloaded again, made it fall behind like that, and
+        // the run that started went silent four times, 1.1 s in all
+        // (tests/player-audio, damaged-once-slow-device). A running chain is
+        // not affected: it waits for its next chunk, and enters one decoded
+        // late where playback has got to (_startNode).
+        const el = this.getElement();
+        const lo = this.anchor === null && el && !el.paused && !el.seeking
+            ? playhead + this._decodeCostS : playhead;
         const hi = playhead + HORIZON_S;
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
-            if (entry.t + entry.dur <= playhead || entry.t > hi) continue;
+            if (entry.t + entry.dur <= lo || entry.t > hi) continue;
             const key = this._key(entry.epoch, entry.t);
             if (this.inflight.has(key) || this.failed.has(key) || this._awaitingBytes(key)) continue;
             const prev = this._noPrev.has(key) ? null : this._contiguousPrev(i);
