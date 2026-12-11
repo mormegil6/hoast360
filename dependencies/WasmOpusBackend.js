@@ -160,15 +160,14 @@ function child(dv, box, type) {
 // sum to its mdat exactly or the parse is refused: a truncated fetch must fail
 // loudly here, never decode as garbage.
 //
-// Returns { packets, durations, times }: times[i] is packet i's decode time in
-// the track's timescale, from tfdt (baseMediaDecodeTime) plus the durations
-// before it, or null when the segment carries no tfdt and its place in the
-// stream is therefore unknown.
-export function parseSegment(ab, trexDuration) {
-    const dv = new DataView(ab);
-    const packets = [], durations = [], times = [];
+// Yields every sample as { o, sz, dd, t }: its offset and size in the
+// segment, its duration, and its decode time in the track's timescale, from
+// tfdt (baseMediaDecodeTime) plus the durations before it, or null when the
+// segment carries no tfdt and its place in the stream is therefore unknown.
+function* samples(dv, trexDuration) {
     let pending = null;   // { sizes, durs, t0 } from the moof awaiting its mdat
     let clock = null;     // decode time just past the last sample read
+    let any = false;
     for (const b of boxes(dv, 0)) {
         if (b.t === 'moof') {
             const sizes = [], durs = [];
@@ -213,16 +212,45 @@ export function parseSegment(ab, trexDuration) {
             let o = b.s, t = pending.t0;
             for (let i = 0; i < pending.sizes.length; i++) {
                 const sz = pending.sizes[i], dd = pending.durs[i];
-                packets.push(new Uint8Array(ab.slice(o, o + sz))); o += sz;
-                durations.push(dd); times.push(t);
+                yield { o: o, sz: sz, dd: dd, t: t };
+                any = true;
+                o += sz;
                 t = (t == null || dd == null) ? null : t + dd;
             }
             clock = t;
             pending = null;
         }
     }
-    if (!packets.length) throw new Error('no moof+mdat pairs in segment');
+    if (!any) throw new Error('no moof+mdat pairs in segment');
+}
+
+// Returns { packets, durations, times }: the samples (see samples()) as
+// packets of their own, their durations and their decode times.
+export function parseSegment(ab, trexDuration) {
+    const packets = [], durations = [], times = [];
+    for (const x of samples(new DataView(ab), trexDuration)) {
+        packets.push(new Uint8Array(ab.slice(x.o, x.o + x.sz)));
+        durations.push(x.dd); times.push(x.t);
+    }
     return { packets: packets, durations: durations, times: times };
+}
+
+// What a segment's container says about its place and length, read without
+// copying its packets (u8, a Uint8Array): { t0, end, smp }. t0 is its first
+// sample's decode time and end the decode time just past its last sample,
+// both in the track's timescale (null when it has no tfdt, or a sample has
+// no duration); smp is how many samples at 48 kHz its packets decode to,
+// counted from their TOC bytes (opusPacketSamples), which is what a decoder
+// outputs for them before any trimming. Throws where parseSegment would, and
+// for a packet whose TOC cannot be read.
+export function segmentTiming(u8, trexDuration) {
+    let t0, end = null, smp = 0;
+    for (const x of samples(new DataView(u8.buffer, u8.byteOffset, u8.byteLength), trexDuration)) {
+        if (t0 === undefined) t0 = x.t;
+        smp += opusPacketSamples(u8.subarray(x.o, x.o + Math.min(x.sz, 2)));
+        end = (x.t == null || x.dd == null) ? null : x.t + x.dd;
+    }
+    return { t0: t0 == null ? null : t0, end: t0 == null ? null : end, smp: smp };
 }
 
 export function extractPackets(ab) {

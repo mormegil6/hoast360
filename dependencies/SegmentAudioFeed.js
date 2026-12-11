@@ -57,7 +57,7 @@
 "use strict";
 
 import { probeEmptyEdit, MODELS as EDIT_MODELS, TRIM_MODELS } from './EmptyEditProbe.js';
-import { COLD_DISCARD_SMP } from './WasmOpusBackend.js';
+import { COLD_DISCARD_SMP, parseInit, segmentTiming } from './WasmOpusBackend.js';
 
 const HORIZON_S = 12;        // decode + schedule this far ahead of the playhead
 const RING_BACK_S = 30;      // encoded ring span behind the playhead
@@ -70,7 +70,18 @@ const RAMP_S = 0.020;        // fade-out of the run's bus at a flush (see _flush
 const STALL_FADE_S = 0.050;  // slower fade when the element stalls
 const PUMP_MS = 500;         // scheduler tick; also woken by events
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
-const JOIN_TOL_S = 0.030;    // chunk considered contiguous within this
+// Two media times are taken as the same point within this: a chunk's start
+// and the junction it is to be placed at (_decodedNear and the queries after
+// it), or a chunk's end and the next one's start where their containers
+// cannot be read (_adjacent). They come from the manifest (on the self-fetch
+// route sometimes from a video fragment's start, _sfOnVideoFrag), and the
+// junction moves off them by the drift corrections (STEP_MAX_S each) and by
+// the pre-skip a cold decodeAudioData decode may lose at its front (312
+// samples, 6.5 ms, in this stack's streams). Far below the segment durations
+// this stack writes, so a chunk is never taken for its neighbour. A choice,
+// not a standard's number. Where the containers can be read, whether two
+// segments meet is decided from them exactly (_adjacent).
+const JOIN_TOL_S = 0.030;
 // A chunk whose predecessor is still on its way waits for it, so it can be
 // decoded warm, until it is this close to playing; then it is decoded cold, so
 // it is ready if the predecessor never comes. The margin is this plus two
@@ -1150,7 +1161,7 @@ export default class SegmentAudioFeed {
         }
         // and the chunk after it may now decode warm with these bytes
         const succ = this.ring[same ? i : i + 1];
-        if (succ && succ.epoch === entry.epoch && Math.abs(succ.t - (entry.t + entry.dur)) < 0.060)
+        if (succ && this._adjacent(entry, succ))
             this._noPrev.delete(this._key(succ.epoch, succ.t));
         if (this.degraded) {
             // no pump runs to prune the ring while the sound is handed over,
@@ -1347,7 +1358,7 @@ export default class SegmentAudioFeed {
         for (let i = ringIndex - 1; i >= 0; i--) {
             const c = this.ring[i];
             if (c.epoch !== entry.epoch) continue;
-            if (Math.abs((c.t + c.dur) - entry.t) >= 0.060) return null;
+            if (!this._adjacent(c, entry)) return null;
             return this._bytesFailed(this._key(c.epoch, c.t)) ? null : c;
         }
         return null;
@@ -1389,15 +1400,57 @@ export default class SegmentAudioFeed {
         if (this.anchor !== null) return false;
         const startT = playhead + START_LEAD_S + this.outputLatency;
         for (const p of this._sfPending)
-            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < 0.060)
+            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S)
                 return p.t <= startT && startT < entry.t;
         return false;
     }
 
+    // True while a fetch of the chunk before this one is on its way. A fetch
+    // has no bytes to read yet, so it is placed by its manifest times.
     _predecessorPending(entry) {
         for (const p of this._sfPending)
-            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < 0.060) return true;
+            if (p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S) return true;
         return false;
+    }
+
+    // True when chunk b follows chunk a in the stream with nothing between
+    // them. From their containers where both can be read, as the WASM
+    // backend reads them (tfdt, then each sample's duration; _timingOf):
+    // a's last sample ends exactly where b's first starts. The two packagers
+    // this stack uses write them so (measured 2026-12-11 on every segment of
+    // the test fixtures, from ffmpeg, and of the VOD clips "directions" and
+    // "colortones", from Shaka Packager). Otherwise (a WebM stream, bytes
+    // that do not parse, no init yet) from their media times, within
+    // JOIN_TOL_S.
+    _adjacent(a, b) {
+        if (a.epoch !== b.epoch) return false;
+        const ta = this._timingOf(a), tb = this._timingOf(b);
+        if (ta && tb && ta.end !== null && tb.t0 !== null) return ta.end === tb.t0;
+        return Math.abs((a.t + a.dur) - b.t) < JOIN_TOL_S;
+    }
+
+    // What a chunk's container says about its timing (segmentTiming in
+    // WasmOpusBackend.js: { t0, end, smp }), or null where it cannot be read.
+    // Read once per entry, and only once its init is in hand.
+    _timingOf(entry) {
+        if (entry.timing !== undefined) return entry.timing;
+        const info = this._initInfo(this._initFor(entry.epoch));
+        if (!info) return null;
+        try { entry.timing = segmentTiming(entry.bytes, info.trexDuration); }
+        catch (e) { entry.timing = null; }
+        return entry.timing;
+    }
+
+    // parseInit of an init segment (WasmOpusBackend.js), or null for one it
+    // cannot read (a WebM stream's, or damaged). Read once per init.
+    _initInfo(init) {
+        if (!init) return null;
+        if (init.info === undefined) {
+            const b = init.bytes;
+            try { init.info = parseInit(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); }
+            catch (e) { init.info = null; }
+        }
+        return init.info;
     }
 
     // True while a run is starting (no anchor: a start, a seek, a rejoin) and
