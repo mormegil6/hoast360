@@ -78,8 +78,7 @@ const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // Two media times are taken as the same point within this: a chunk's start
 // and the junction it is to be placed at (_decodedNear and the queries after
 // it), or a chunk's end and the next one's start where their containers
-// cannot be read (_adjacent). They come from the manifest (on the self-fetch
-// route sometimes from a video fragment's start, _sfOnVideoFrag), and the
+// cannot be read (_adjacent). They come from the manifest, and the
 // junction moves off them by the drift corrections (STEP_MAX_S each) and by
 // the pre-skip a cold decodeAudioData decode may lose at its front (312
 // samples, 6.5 ms, in this stack's streams). Far below the segment durations
@@ -131,10 +130,38 @@ const XF_SMP = 256;
 // ms". The slack of the sample count check where a stream's container cannot
 // be read (_fewestDecodedSmp).
 const MAX_OPUS_PACKET_SMP = 5760;
-// live MPD refresh: reread when the horizon nears the snapshot's last known
-// segment, rate-limited so a stalled edge cannot spin
+// LIVE MANIFEST REFRESH (_sfEnsure). A manifest that says it is live
+// (type="dynamic") is read again every minimumUpdatePeriod it declares, held
+// between MPD_REFRESH_FLOOR_MS and MPD_REFRESH_CEIL_MS; one that declares
+// none, or a static one, only when the horizon nears the snapshot's last
+// known segment (MPD_REFRESH_LEAD_S), and then at most every
+// MPD_REFRESH_FALLBACK_MS. Earshot declares PT2S. Reading it at 5 s
+// whatever it declared found a segment written 4 s before it played up to
+// 5 s late after an encoder restart (tests/player-audio, live-restart-seek).
+// It is also read again at once (no sooner than the floor) when the playhead
+// lies before the snapshot's first segment, which a timeline that slid
+// before an encoder restart puts there once the picture moves to the new
+// run (live-restart-no-init); a window that has not slid starts at zero in
+// both runs, and there the restart is found by the rules in _isRebased.
+// And at once when dash.js has loaded a live manifest whose
+// availabilityStartTime is not the one the feed last read
+// (_onManifestLoaded): dash.js polls it too, and an encoder restart
+// changes it. The floor and ceiling are choices, not a
+// standard's numbers: the floor keeps a manifest that declares PT0S from
+// being read on every pump, and the ceiling keeps a restart from going
+// unnoticed for longer than that.
 const MPD_REFRESH_LEAD_S = 4;
-const MPD_REFRESH_MIN_MS = 5000;
+const MPD_REFRESH_FALLBACK_MS = 5000;
+const MPD_REFRESH_FLOOR_MS = 1000;
+const MPD_REFRESH_CEIL_MS = 10000;
+// A read of the manifest that has not answered in this long has failed, and
+// the next one is sent (the backoff in _selfFetchSetup). Nothing else bounds
+// it, and only one read is on its way at a time: a request that never
+// answered stopped every read after it, and a restart after that was never
+// found (tests/player-audio, live-manifest-hang). The same as the refresh
+// ceiling, so a hung read delays the next one no longer than the slowest
+// refresh pace would. A choice, not a standard's number.
+const MPD_READ_TIMEOUT_MS = MPD_REFRESH_CEIL_MS;
 // run start: wait for this much decoded content before anchoring, so Safari's
 // busy first seconds do not underrun-resync audibly before settling
 // Cushion required before the first note sounds, and it is load-bearing.
@@ -149,6 +176,19 @@ const MPD_REFRESH_MIN_MS = 5000;
 // seam-check several times: a single clean run means nothing here, all three
 // lower values passed once before failing.
 const MIN_START_AHEAD_S = 3.5;    // contiguous decoded audio needed before a run starts
+// THE NEW RUN'S OPENING. After an encoder restart the picture plays the old
+// run from its buffer until dash.js moves it onto the new one; on an iPhone
+// (Safari, the stack's own encoder restarted, 8 runs) it moved to the new
+// run's start (it seeked to 0). Meanwhile the feed fetches and decodes the
+// new run's first segments up to this far past its start, so that its sound
+// can start as soon as the picture gets there: a start needs
+// MIN_START_AHEAD_S of decoded sound, and two 2 s segments decoded one after
+// the other only once the picture had moved cost half a second of silence
+// (tests/player-audio, live-restart-reanchor). If the picture lands
+// elsewhere, the feed fetches there as after any seek and this was only
+// extra downloads. What a start needs, plus one 2 s segment for where in
+// its first segment the picture lands. A choice, not a standard's number.
+const NEW_RUN_OPENING_S = MIN_START_AHEAD_S + 2;
 const WATCHDOG_S = 15;       // no audio fragments for this long: degrade
 const STRIKE_WINDOW_S = 60;  // decode-failure strikes counted in this window
 const STRIKE_LIMIT = 3;      // segments failing in a row, none decoding between
@@ -293,7 +333,17 @@ export default class SegmentAudioFeed {
         this.feedBus.gain.value = 1;   // and it stays at one: a flush fades the run's own bus (see _flush)
         this.runBus = null;            // this run's GainNode into feedBus, made on its first node
 
+        // TWO EPOCHS. An epoch is one encoder run's timeline: a restart starts
+        // the media times and segment numbers again from zero, so the same
+        // time means different sound in two epochs. epoch is the newest one
+        // seen, which every download goes to (_sfFetch). playEpoch is the one
+        // the picture shows, which the scheduler, the decoder and the
+        // queries behind them read (_decodedAt and the rest): the picture
+        // goes on playing the old run from its buffer for a while after the
+        // manifest has shown the restart, and its sound is the old run's
+        // until its playhead is on the new one (_followPicture).
         this.epoch = 0;
+        this.playEpoch = 0;
         this.presentationShiftS = 0; // video elst delay the engine does not apply (audio placed earlier by this)
         this.elstEdit = null;        // { emptyS, trimS } from the latest video init that had an edit list
         this.engineEdit = null;      // how this engine's MSE applies such an edit list (EmptyEditProbe)
@@ -306,7 +356,7 @@ export default class SegmentAudioFeed {
             scope.engineEdit = r.model;
             scope._applyShift();
         });
-        this.inits = new Map();     // representationId -> { bytes, epoch, timecodeScale }
+        this.inits = new Map();     // epoch + ':' + representationId -> { bytes, epoch, rep, url, timecodeScale }
         this.ring = [];              // { epoch, t, dur, bytes, seg, ... } sorted by t: the entries of segs
         this.segs = new Map();       // key -> the segment's record (see PHASES)
         this._decoding = 0;          // records with a decode running (the decode slots taken)
@@ -349,7 +399,8 @@ export default class SegmentAudioFeed {
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
-            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0, badRecord: 0 };
+            xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0, badRecord: 0,
+            staleManifests: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         this.fadedAt = [];
@@ -361,13 +412,9 @@ export default class SegmentAudioFeed {
         this.decodeBackend = opts.decodeBackend || null;
         // Self-fetch mode, for engines whose MSE refuses the audio type: dash.js
         // then drops the audio AdaptationSet and never loads an audio byte, so
-        // there is nothing to tap. The feed instead fetches audio segments
-        // itself, keyed to the VIDEO fragments dash.js still loads: same muxer,
-        // same seg_duration, aligned numbering, so video segment N maps to
-        // audio segment N through the manifest's SegmentTemplates. Video
-        // startTime stands in for audio startTime; the tracks' presentation
-        // offsets differ only by the Opus pre-skip (~7 ms), inside the drift
-        // deadband, and junction chaining owns placement after the first chunk.
+        // there is nothing to tap. The feed instead reads the manifest itself
+        // and fetches the audio segments its timeline lists around the
+        // element's clock (_sfEnsure).
         this.selfFetchAudio = !!opts.selfFetchAudio;
         // The binaural decoder runs cardioid placeholder filters until its
         // HRIRs load; audio scheduled before that is quiet and non-spatial,
@@ -375,11 +422,22 @@ export default class SegmentAudioFeed {
         // until the render is real. Decoding continues meanwhile, so the
         // cushion is already built when audio does start.
         this.renderReady = opts.renderReady !== false;
-        this._sf = null;              // { aInitUrl, aMedia(n)->url, vNumberRe, dN }
+        this._sf = null;              // the manifest snapshot in hand (_sfLoad): { aInitUrl, aMedia(n)->url, segs, ... }
+        this._sfLastAstMs = null;     // the availabilityStartTime of the last manifest read, taken or not (_onManifestLoaded)
+        // every run the feed has taken a snapshot of (_sfLoad): { astMs, its
+        // availabilityStartTime, epoch, the newest epoch taken with it }
+        this._astRuns = [];
+        // The picture's last jump (a seek, a rebase of its clock, a jump back
+        // with no seek event): { t: where it landed, at: when, advancedAt:
+        // when it was first seen playing on from there }; the only way
+        // onto a restarted encoder's new run (_followPicture)
+        this._move = null;
+        this._epochFrom = -Infinity;  // no jump before this can have been onto the newest run (_followPicture)
         this._frontWaitSince = null;  // when this start began waiting for a cold front's predecessor
 
         this.mp = null;
         this._onFrag = this._onFrag.bind(this);
+        this._onManifestLoaded = this._onManifestLoaded.bind(this);
         this._listeners = [];
         this._seekTimer = null;
         this._wakeTimer = null;       // one extra pump where a wait ends (_wakeIn)
@@ -408,13 +466,40 @@ export default class SegmentAudioFeed {
         // the same module as any imported dashjs, so shared event constants
         // cannot be assumed
         mediaPlayer.on('fragmentLoadingCompleted', this._onFrag);
+        mediaPlayer.on('manifestLoaded', this._onManifestLoaded);
     }
 
     detach() {
         if (this.mp) {
             try { this.mp.off('fragmentLoadingCompleted', this._onFrag); } catch (e) { /* already detached */ }
+            try { this.mp.off('manifestLoaded', this._onManifestLoaded); } catch (e) { /* already detached */ }
             this.mp = null;
         }
+    }
+
+    // DASH.JS HAS LOADED THE MANIFEST, at its start and at every refresh of a
+    // live one (its ManifestModel fires 'manifestLoaded' with the parsed
+    // manifest, in which availabilityStartTime is a Date). An encoder
+    // restart starts a new run with an availabilityStartTime of its own
+    // (ffmpeg's dash muxer sets it at its first packet, libavformat/dashenc.c
+    // in 7.1), and dash.js sees it at its next refresh, before it moves the
+    // picture there. A live manifest whose availabilityStartTime is not the
+    // one the feed last read has the feed read the manifest itself at once,
+    // and _sfLoad decides as for any read whether it is a new run; the
+    // feed's own refresh (_sfEnsure) goes on beside this, for a dash.js that
+    // stops polling. On the route where dash.js loads the audio the feed
+    // reads the manifest only here, to find a restart whose audio init is
+    // the same bytes (tests/player-audio, chromium-live-restart-same-init).
+    _onManifestLoaded(e) {
+        if (this.destroyed || this._permanent || !this.mp) return;
+        const m = e && e.data;
+        if (!m || m.type !== 'dynamic') return;
+        const ast = m.availabilityStartTime;
+        const astMs = ast instanceof Date ? ast.getTime() : SegmentAudioFeed._dateMs(ast);
+        if (astMs === null || !isFinite(astMs) || astMs === this._sfLastAstMs) return;
+        // the first read is on its way (attach), and it is this manifest
+        if (this._sfLoading && this._sfLastAstMs === null) return;
+        this._selfFetchSetup(this.mp);
     }
 
     connectTo(destination) {
@@ -493,7 +578,7 @@ export default class SegmentAudioFeed {
         return {
             lastResyncs: this._lastResyncs || [],
             ctxStates: this._ctxStates || [],
-            state: this.state, epoch: this.epoch, N: this.N,
+            state: this.state, epoch: this.epoch, playEpoch: this.playEpoch, N: this.N,
             ring: this.ring.length, decoded: this._bufCount(),
             scheduled: this.nodes.length,
             drift: this._medianDrift(),
@@ -637,6 +722,8 @@ export default class SegmentAudioFeed {
             self._on(el, 'play', function () { self._resume(); });
             self._on(el, 'playing', function () { self._resume(); });
             self._on(el, 'seeking', function () {
+                // a seek onto a restarted encoder's new run (_followPicture)
+                self._noteJump(el, false);
                 // A seek can land anywhere, including on content whose decoded
                 // chunks were pruned and which are still marked asked for.
                 self._forgetFetched();
@@ -686,6 +773,14 @@ export default class SegmentAudioFeed {
         this._wrapArmedAt = null;
         const el = this.getElement();
         if (!el || el.paused || this.destroyed || this.degraded) return;
+        // NOT WHILE A SEEK IS UNDER WAY. currentTime already reads the target
+        // then, but the picture holds still until 'seeked', which resumes
+        // (debounced, see there). A run anchored in between mapped the
+        // target to a moment before the picture moved and played every
+        // sample that much early: 10 ms in tests/player-audio
+        // (live-restart-mid-decode, a timer pump inside a 20 ms seek, with
+        // the new run's sound already decoded so the start was immediate).
+        if (el.seeking) return;
         // IDEMPOTENT. Both 'play' and 'playing' land here, and at startup they
         // fire ~0.7 s apart: without this guard the second one tore down the
         // chain the first had just built and re-anchored it, an audible drop
@@ -714,7 +809,12 @@ export default class SegmentAudioFeed {
     // rebuilds against the rebased clock.
     reanchor() {
         if (this.destroyed) return;
+        const elR = this.getElement();
+        if (elR) this._noteJump(elR, false);
         this._forgetFetched();
+        // the jump is this rebase's, not one for the clock watch to find
+        // again and rebuild a second time (_watchClock)
+        this._lastPumpT = undefined;
         this._flush(RAMP_S);
         this.state = this.state === 'paused' ? 'paused' : 'stalled';
         const el = this.getElement();
@@ -725,27 +825,81 @@ export default class SegmentAudioFeed {
 
     // ---- self-fetched audio (MSE-refused engines) --------------------------
 
+    // READS THE MANIFEST, the one way every caller does (the start, the
+    // sweep's refresh in _sfEnsure, a video init in _onFrag, a manifest
+    // dash.js has loaded in _onManifestLoaded, the backoff below). One read
+    // at a time: a call while one is on its way asks for one more read once
+    // it lands (a video init may have come after that read was sent, and
+    // must see a manifest at least as new), and a read started here cancels
+    // a pending backoff retry, which would otherwise send a second one
+    // beside it. A read is bounded (MPD_READ_TIMEOUT_MS in _sfLoad), so
+    // one that never answers does not hold the place for ever. _sfReadAt
+    // is when the last read ended, whatever came of it: the sweep paces its
+    // refresh by it, so a read that failed or brought back an older
+    // manifest does not leave a refresh due on every pump (the backoff owns
+    // the next read after a failure). On the route where dash.js loads the
+    // audio the snapshot only tells an encoder restart (_onManifestLoaded):
+    // nothing is fetched after it, and a read that fails is left to dash.js's
+    // next refresh.
     _selfFetchSetup(mediaPlayer) {
         const self = this;
+        if (this._sfLoading) { this._sfReadAgain = true; return; }
+        if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
         const loaded = this._sfLoad(mediaPlayer);
-        if (!loaded) { this._sfRetry = setTimeout(function () { self._selfFetchSetup(mediaPlayer); }, 500); return; }
+        if (!loaded) {
+            this._sfRetry = setTimeout(function () { self._sfRetry = null; if (!self.destroyed) self._selfFetchSetup(mediaPlayer); }, 500);
+            return;
+        }
+        this._sfLoading = true;
+        this._sfReadAgain = false;
+        const again = function () {
+            self._sfLoading = false;
+            self._sfReadAt = performance.now();
+            if (!self._sfReadAgain || self.destroyed || self.degraded || !self.mp) return false;
+            self._sfReadAgain = false;
+            self._selfFetchSetup(self.mp);
+            return true;
+        };
         loaded.then(function () {
-            if (!self.destroyed) self._sfFetchInit();
+            if (again() || self.destroyed || !self.selfFetchAudio) return;
+            // The audio init once per run, and again only when the manifest
+            // names another: downloaded after every read, it was 30 requests
+            // a minute at PT2S, each one more chance to fetch the new run's
+            // init just after a read that still listed the old run.
+            const sf = self._sf;
+            const have = sf && self.inits.get(self.epoch + ':0');
+            if (sf && (!have || have.url !== sf.aInitUrl)) self._sfFetchInit();
+            // the segments the manifest has just listed are asked for now,
+            // not at the next timer pump up to PUMP_MS later: after an
+            // encoder restart that wait was part of the silence before the
+            // new run's sound (tests/player-audio, live-restart-reanchor)
+            if (!self.degraded) self._pump();
         }).catch(function (e) {
-            if (self.destroyed) return;
+            if (again() || self.destroyed) return;
+            const msg = (e && e.message) || String(e);
+            if (!self.selfFetchAudio) {
+                console.log('SegmentAudioFeed: manifest read failed (' + msg + ')');
+                return;
+            }
             // While the sound is handed over, the probe reads the manifest
             // again itself when it needs it (_probeFetch), and retrying here
             // as well would keep a second loop of requests going.
             if (self.degraded) return;
-            const msg = (e && e.message) || String(e);
             // Structural manifest problems are permanent; a lost request is
             // not. Degrading on the first network miss cost the whole session,
             // and on Safari the element-audio path degraded TO is silent
             // (dash.js dropped the audio set), so this must retry like every
-            // other fetch in this file does.
+            // other fetch in this file does. Only a start that never got a
+            // manifest gives up (the sound goes to the element path, and the
+            // probe goes on trying). With a snapshot in hand a failed refresh
+            // opens nothing: the sound goes on from the snapshot for as long
+            // as it lists, the element path has nothing to give on this
+            // route, and the probe's slower pace (up to PROBE_MAX_S) kept the
+            // sound away up to 30 s after the manifest was back
+            // (tests/player-audio, live-manifest-outage-long).
             const structural = /AdaptationSet|SegmentTemplate/.test(msg);
             self._sfFails = (self._sfFails || 0) + 1;
-            if (structural || self._sfFails > 8) {
+            if (structural || (!self._sf && self._sfFails > 8)) {
                 self._degrade('self-fetch setup: ' + msg, structural);
                 return;
             }
@@ -769,12 +923,31 @@ export default class SegmentAudioFeed {
         // dash.js hands back whatever it was given, which may be a bare path;
         // template resolution below needs an absolute base
         try { mpdUrl = new URL(mpdUrl, document.baseURI).href; } catch (e) { /* leave as-is; the fetch will say */ }
-        return fetch(mpdUrl, { cache: 'no-store' }).then(function (r) {
+        const sentAt = performance.now();
+        // bounded (MPD_READ_TIMEOUT_MS): an answer after that is not waited
+        // for, and the request is cancelled where the platform can
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        let timer = null;
+        const timedOut = new Promise(function (_, rej) {
+            timer = setTimeout(function () {
+                if (ctrl) { try { ctrl.abort(); } catch (e) { /* nothing to cancel */ } }
+                rej(new Error('MPD read timed out after ' + MPD_READ_TIMEOUT_MS + 'ms'));
+            }, MPD_READ_TIMEOUT_MS);
+        });
+        const read = fetch(mpdUrl, ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' }).then(function (r) {
             if (!r.ok) throw new Error('MPD HTTP ' + r.status);
             return r.text();
-        }).then(function (xml) {
+        });
+        return Promise.race([read, timedOut]).finally(function () { clearTimeout(timer); }).then(function (xml) {
             if (self.destroyed) return;
             const doc = new DOMParser().parseFromString(xml, 'text/xml');
+            // An answer that is not a manifest at all (a Wi-Fi login page or
+            // a proxy's error page sent with status 200, an empty body) says
+            // nothing about the stream: it is a failed read, retried like a
+            // 503, never the structural fault below. Read as one, its missing
+            // AdaptationSet stopped the sound for the rest of the session
+            // while the picture came back (iPhone, 2026-12-11).
+            if (!doc.querySelector('MPD')) throw new Error('MPD read: the answer is not a manifest');
             const sets = doc.querySelectorAll('AdaptationSet');
             const audioSets = [];
             let v = null;
@@ -863,14 +1036,13 @@ export default class SegmentAudioFeed {
                          // @duration manifests have no timeline to walk; the
                          // grid IS the truth there, so it stays the fallback
                          segDur: fixed || (segs.length ? segs[0].d : null),
+                         // addressed by a SegmentTimeline, even one with no
+                         // entries yet (an encoder that has just started)
+                         timeline: !fixed && !!st.querySelector('SegmentTimeline'),
                          p0: segs.length ? segs[0].t : 0, pto: pto,
                          mediaTpl: st.getAttribute('media') || '', rid: rid };
             };
             const A = tpl(a), V = tpl(v);
-            // regex that recovers N from a completed video fragment URL
-            const esc = V.mediaTpl.split('$RepresentationID$').join(V.rid)
-                .replace(/[.*+?^{}()|[\]\\]/g, '\\$&')
-                .replace(/\\\$Number(%0\d+d)?\\\$/, '(\\d+)');
             self._sfFails = 0;
             const prevSf = self._sf;
             // THE PRESENTATION'S LAST SEGMENT, whose last Opus sample may end
@@ -885,11 +1057,51 @@ export default class SegmentAudioFeed {
             const mpdEl = doc.querySelector('MPD');
             const complete = !!mpdEl && (mpdEl.getAttribute('type') || '') === 'static'
                 && doc.querySelectorAll('Period').length === 1;
+            // A live manifest is read again every minimumUpdatePeriod it
+            // declares, within bounds (MPD_REFRESH_FLOOR_MS and _CEIL_MS);
+            // one that declares none, or a static one, only near the
+            // snapshot's end, at the fallback pace (_sfEnsure).
+            const dynamic = !!mpdEl && (mpdEl.getAttribute('type') || '') === 'dynamic';
+            const mupS = mpdEl ? SegmentAudioFeed._isoDurationS(mpdEl.getAttribute('minimumUpdatePeriod')) : null;
+            const refreshMs = mupS === null ? MPD_REFRESH_FALLBACK_MS
+                : Math.min(MPD_REFRESH_CEIL_MS, Math.max(MPD_REFRESH_FLOOR_MS, mupS * 1000));
             const next = { aInitUrl: A.init, aMedia: A.media, aStart: A.start,
-                           segs: A.segs, segDur: A.segDur || V.segDur, p0: A.p0,
+                           segs: A.segs, segDur: A.timeline ? A.segDur : (A.segDur || V.segDur), p0: A.p0,
+                           timeline: A.timeline,
                            lastN: complete && A.segs.length ? A.segs[A.segs.length - 1].n : null,
-                           vNumberRe: new RegExp(esc + '$'), dN: A.start - V.start,
-                           at: performance.now() };
+                           dynamic: dynamic, refreshMs: refreshMs, poll: dynamic && mupS !== null,
+                           astMs: SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('availabilityStartTime')),
+                           publishMs: SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('publishTime')),
+                           sentAt: sentAt };
+            if (next.dynamic && next.astMs !== null) self._sfLastAstMs = next.astMs;
+            // AN OLDER MANIFEST THAN THE ONE IN HAND is not taken: a cache or
+            // a second origin can answer with a copy written before the last
+            // one read, and taken, its shorter list looked like a timeline
+            // that went back (an encoder restart, below). ffmpeg's DASH
+            // muxer writes publishTime, the moment it wrote the manifest, on
+            // every live write, and availabilityStartTime once, at its first
+            // packet (libavformat/dashenc.c in 7.1), so the second tells one
+            // run from another (_astMove). Within one run a copy with an
+            // earlier publishTime is older. A run the feed has already left
+            // (an availabilityStartTime it has taken before, earlier than
+            // the one in hand) is older as well. An earlier
+            // availabilityStartTime it has never seen is a new run on an
+            // origin whose clock has stepped back, and is taken: refused, a
+            // whole run was refused with it, as it never moves forward again
+            // (tests/player-audio, live-restart-clock-back). publishTime is
+            // not compared across runs, for the same reason.
+            if (prevSf && prevSf.dynamic && next.dynamic) {
+                const move = SegmentAudioFeed._astMove(prevSf, next);
+                const tolMs = SegmentAudioFeed._runTolMs(prevSf, next);
+                const older = move === -1
+                    ? self._astRuns.some(function (a) { return Math.abs(a.astMs - next.astMs) < tolMs; })
+                    : move !== 1 && prevSf.publishMs !== null && next.publishMs !== null && next.publishMs < prevSf.publishMs;
+                if (older) {
+                    self.counters.staleManifests++;
+                    console.log('SegmentAudioFeed: a manifest older than the one in hand, not taken');
+                    return;
+                }
+            }
             // A REBASED TIMELINE IS A DISCONTINUITY, whatever the init bytes
             // say. ffmpeg regenerates byte-identical audio inits across
             // restarts for an unchanged encoder config, so the init-compare
@@ -907,16 +1119,270 @@ export default class SegmentAudioFeed {
             // because _prune deliberately never age-prunes across a
             // discontinuity. What actually distinguishes a restart is that the
             // SAME segment number maps to a DIFFERENT presentation time.
-            if (self._isRebased(prevSf, next)) {
+            //
+            // The snapshot compared against is the last one taken, also when
+            // a video init asked for this read (_onFrag): clearing it there
+            // first left nothing to compare with, and a restart was never
+            // seen on that path (tests/player-audio, live-restart-seek).
+            //
+            // A restart that a different audio init has already shown since
+            // the last snapshot was taken (_onFrag, on the route where
+            // dash.js loads the audio) is the same restart, and is not
+            // counted again.
+            //
+            // A NEW RUN CANNOT HAVE WRITTEN MORE than the time since the last
+            // read was sent: that read did not show it, so it started
+            // after. A list that changed in a way only a restart explains
+            // and that lists more than that is an older copy of the run in
+            // hand (on an origin that writes no publishTime, which tells one
+            // otherwise), and is not taken. Taken for a restart, the sound
+            // stayed on the old run for good: the picture never jumps, as
+            // there is nowhere to jump to (tests/player-audio,
+            // live-stale-manifest-nopub). A new availabilityStartTime is a
+            // new run whatever its list says.
+            const rebased = self._isRebased(prevSf, next);
+            const astMove = SegmentAudioFeed._astMove(prevSf, next);
+            if (rebased && astMove !== 1 && astMove !== -1) {
+                let writtenS = 0;
+                for (let i = 0; i < next.segs.length; i++) writtenS += next.segs[i].d;
+                if (writtenS * 1000 > performance.now() - prevSf.sentAt + SegmentAudioFeed._runTolMs(prevSf, next)) {
+                    self.counters.staleManifests++;
+                    console.log('SegmentAudioFeed: a manifest that lists more than a new run could have written since the last read, not taken');
+                    return;
+                }
+            }
+            const counted = rebased && self._initBumpAt != null && self._initBumpAt >= prevSf.sentAt;
+            if (rebased && !counted) {
                 self.epoch++;
                 self.counters.epochBumps++;
                 // read by _strike() to tell restart debris from a decoder
-                // problem; it was never assigned, so that window never applied
+                // problem
                 self._lastEpochBumpAt = performance.now();
                 self._forgetAsked();
+                // The previous snapshot did not show the restart, so the
+                // picture cannot have been moved onto the new run before
+                // that read was sent (_followPicture).
+                self._epochFrom = prevSf.sentAt;
             }
+            // where the run before began, as far as anyone can still
+            // reach it (_followPicture), and what it listed last, which the
+            // picture can still be playing (_sfEnsureOldRun)
+            if (rebased) {
+                self._oldRunFirstT = prevSf.segs && prevSf.segs.length ? prevSf.segs[0].t : null;
+                self._oldSf = prevSf;
+            }
+            next.epoch = self.epoch;
             self._sf = next;
+            if (next.dynamic && next.astMs !== null) {
+                const tolMs = SegmentAudioFeed._runTolMs(prevSf || next, next);
+                const known = self._astRuns.find(function (a) { return Math.abs(a.astMs - next.astMs) < tolMs; });
+                // a restart on an origin that keeps availabilityStartTime
+                // gives the same value a later epoch
+                if (known) known.epoch = Math.max(known.epoch, next.epoch);
+                else {
+                    self._astRuns.push({ astMs: next.astMs, epoch: next.epoch });
+                    if (self._astRuns.length > 16) self._astRuns.shift();
+                }
+            }
+            if (rebased && !counted) self._afterRebase();
         });
+    }
+
+    // An encoder restart has just been seen (a manifest read in _sfLoad, or
+    // a different audio init in _onFrag). The picture may still be playing
+    // the old run from its buffer, and then its sound stays the old run's
+    // until the picture is on the new one (_followPicture). While the sound
+    // is handed over nothing of the feed's is playing, and the new run is
+    // taken at once.
+    _afterRebase() {
+        if (this.degraded) this._showNewestEpoch(true);
+        else this._followPicture(true);
+    }
+
+    // Whether media time t lies within what the newest run is known to
+    // cover (the manifest's list for it, or its chunks in hand), or more
+    // than a second before the first segment the old run's manifest still
+    // listed (_followPicture).
+    _landedOnNewest(t) {
+        let lo = Infinity, hi = -Infinity;
+        const sf = this._sf;
+        if (sf && sf.epoch === this.epoch && sf.segs && sf.segs.length) {
+            const last = sf.segs[sf.segs.length - 1];
+            lo = sf.segs[0].t; hi = last.t + last.d;
+        }
+        for (let i = 0; i < this.ring.length; i++) {
+            const c = this.ring[i];
+            if (c.epoch !== this.epoch) continue;
+            lo = Math.min(lo, c.t); hi = Math.max(hi, c.t + c.dur);
+        }
+        if (t >= lo - JOIN_TOL_S && t <= hi) return true;
+        return this._oldRunFirstT != null && t < this._oldRunFirstT - 1;
+    }
+
+    // The picture's clock has jumped: a seek (from its 'seeking'), a rebase
+    // of the clock the page reports (reanchor), or a jump back the clock
+    // watch saw with no seek event (_watchClock). Where it landed is
+    // remembered for _followPicture, and looked at at once.
+    _noteJump(el, rebuild) {
+        this._move = { t: this._masterTime(el), at: performance.now(), advancedAt: null };
+        this._followPicture(rebuild);
+    }
+
+    // WHICH RUN THE PICTURE SHOWS after an encoder restart. Continuous
+    // playback never crosses from one run to another: the new run is
+    // another timeline, and the picture gets onto it only by a jump of its
+    // clock (a seek, or a rebase the page reports), which _noteJump
+    // records. So only where the picture last jumped to is looked at, and
+    // only a jump made after the restart could have been seen
+    // (_epochFrom). Read from the playhead as it plays, a picture that
+    // paused or stalled on the old run with its buffer intact was taken for
+    // the new run as soon as the new run's list caught up with it, and the
+    // new run's sound played under the old run's picture (tests/player-audio,
+    // live-restart-pause-old-run, live-restart-young-stall).
+    //
+    // A jump is no proof of leaving the old run either: dash.js makes small
+    // seeks over gaps, and a viewer can scrub within what it still holds of
+    // the old run, which plays without a fetch (live-restart-gap-seek,
+    // live-restart-scrub-back). The jump is onto the newest run when it
+    // landed within what that run is known to cover: the manifest's list
+    // for it, or its chunks in hand (dash.js loads them on the route where
+    // it loads the audio). Or when it landed more than a second before the
+    // first segment the old run's manifest still listed, where nothing of
+    // the old run can be, as a move to a timeline that starts again from
+    // zero puts it while the new run lists nothing yet. Neither yet: the
+    // new run's list may not reach where the picture landed (dash.js read a
+    // newer manifest than the feed's), so it is looked at again on every
+    // pump until the picture has played on from there and a manifest has
+    // been read since: anything of the new run the picture plays, a
+    // manifest listed before it played it, and on the other route dash.js
+    // loaded its chunk before. Then the jump was within the old run.
+    // A scrub on the old run to a time the new run's list also covers looks
+    // the same as a move, and is taken for one: the media time means both.
+    // rebuild: as _showNewestEpoch.
+    _followPicture(rebuild) {
+        if (this.playEpoch === this.epoch) return;
+        const mv = this._move;
+        if (!mv || mv.at < this._epochFrom) return;
+        const el = this.getElement();
+        if (!el) return;
+        if (this._landedOnNewest(mv.t)) {
+            this._move = null;
+            this._showNewestEpoch(rebuild);
+            return;
+        }
+        if (mv.advancedAt === null) {
+            if (!el.paused && !el.seeking && this._masterTime(el) > mv.t + JOIN_TOL_S) mv.advancedAt = performance.now();
+            return;
+        }
+        const sf = this._sf;
+        if (!this.selfFetchAudio || (sf && sf.sentAt > mv.advancedAt)) this._move = null;
+    }
+
+    // THE PICTURE NOW SHOWS THE NEWEST RUN. Everything of the older runs is
+    // dropped: their bytes, their decoded sound and their inits, because
+    // their media times are now another run's, and a query that matched by
+    // time alone played the old run's sound on the new timeline and saw a
+    // false hole at the junction (tests/player-audio, live-restart-seek).
+    // A decode of them still running is dropped when it lands
+    // (_decodeChunk). rebuild: the sound scheduled so far belongs to the
+    // old run and is faded out, and the chain is built again on the new
+    // one; a caller that rebuilds itself (a seek, a rebase) passes false.
+    _showNewestEpoch(rebuild) {
+        if (this.playEpoch === this.epoch) return;
+        this.playEpoch = this.epoch;
+        // Failures at the new run's first segments are restart debris as
+        // much as those right after the restart was read, and the picture
+        // can reach them up to the old run's buffer later: the window in
+        // which _strike() takes failures for debris counts from here as
+        // well as from the epoch bump.
+        this._lastEpochBumpAt = performance.now();
+        const pe = this.playEpoch;
+        const self = this;
+        this.ring = this.ring.filter(function (c) { return c.epoch >= pe; });
+        this.segs.forEach(function (sg) {
+            if (sg.epoch >= pe) return;
+            if (sg.entry) self._dropBytes(sg);
+            sg.buf = null;
+            sg.asked = false;
+            self._dropIfEmpty(sg);
+        });
+        // An older run's init goes, but not the last one when the new run
+        // has none of its own: dash.js appends an init it holds in its cache
+        // without loading it (BufferController.appendInitSegmentFromCache,
+        // keyed by representation id, which a restarted encoder keeps), and
+        // the feed then hears of no init for the new run. Kept under the new
+        // run, it is the init dash.js appended; deleted, _initFor has nothing
+        // and the new run never sounds (review of 2026-12-12; a real init
+        // event for the new run, which Chromium sent in every run measured,
+        // replaces it in _onFrag).
+        let newest = null, own = false;
+        this.inits.forEach(function (v) {
+            if (v.epoch >= pe) own = true;
+            else if (!newest || v.epoch > newest.epoch) newest = v;
+        });
+        const dead = [];
+        this.inits.forEach(function (v, k) { if (v.epoch < pe) dead.push(k); });
+        dead.forEach(function (k) { self.inits.delete(k); });
+        // Only where dash.js supplies the inits: the self-fetching feed loads
+        // the new run's init itself (_selfFetchSetup compares its url), and a
+        // copy filed under the new run would stand in for it.
+        if (!own && newest && !this.selfFetchAudio) {
+            const kept = Object.assign({}, newest, { epoch: pe });
+            this.inits.set(pe + ':' + kept.rep, kept);
+        }
+        console.log('SegmentAudioFeed: the picture is on the new encoder run (epoch ' + pe + ')');
+        if (!rebuild || this.degraded) return;
+        this._lastPumpT = undefined;
+        this._flush(RAMP_S);
+        if (this.state !== 'paused') this.state = 'stalled';
+        const el = this.getElement();
+        if (el && !el.paused) this._resume();
+    }
+
+    // An xs:dateTime as the MPD writes it ("2026-12-11T16:04:57.034Z"), in
+    // milliseconds since 1970, or null when there is none or it cannot be
+    // read.
+    static _dateMs(v) {
+        if (!v) return null;
+        const ms = Date.parse(v);
+        return isFinite(ms) ? ms : null;
+    }
+
+    // Whether two live manifests are of the same encoder run, from their
+    // availabilityStartTime: 0 the same run, 1 the second is of a later one,
+    // -1 of an earlier one, null when either has none. Compared as a time,
+    // not as text, and only a move of at least the shortest segment either
+    // lists counts (_runTolMs): a run cannot start again before the one
+    // before it had written that segment, which took at least that long
+    // after its start, so a value written another way, or one that moves by
+    // a millisecond, is the same run (tests/player-audio, live-ast-rewritten).
+    static _astMove(a, b) {
+        if (!a || !b || a.astMs === null || b.astMs === null) return null;
+        const tolMs = SegmentAudioFeed._runTolMs(a, b);
+        const d = b.astMs - a.astMs;
+        return d >= tolMs ? 1 : d <= -tolMs ? -1 : 0;
+    }
+
+    // The shortest segment the first snapshot lists, or the second where the
+    // first lists none (a run that has just started), in milliseconds; one
+    // second where neither lists any.
+    static _runTolMs(a, b) {
+        let shortestS = Infinity;
+        [a, b].forEach(function (sf) {
+            if (shortestS < Infinity || !sf || !sf.segs) return;
+            for (let i = 0; i < sf.segs.length; i++) shortestS = Math.min(shortestS, sf.segs[i].d);
+        });
+        return shortestS < Infinity ? shortestS * 1000 : 1000;
+    }
+
+    // An ISO 8601 duration as the MPD writes it (PnDTnHnMnS, as in "PT2S"
+    // or "PT0.5S"), in seconds, or null when there is none or it cannot be
+    // read. Years and months have no fixed length and are not read.
+    static _isoDurationS(v) {
+        if (!v) return null;
+        const m = /^\s*P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?\s*$/.exec(v);
+        if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined && m[4] === undefined)) return null;
+        return (+(m[1] || 0)) * 86400 + (+(m[2] || 0)) * 3600 + (+(m[3] || 0)) * 60 + (+(m[4] || 0));
     }
 
     _sfFetchInit() {
@@ -943,20 +1409,26 @@ export default class SegmentAudioFeed {
     _sfLoadInit() {
         const self = this;
         if (!this._sf) return Promise.reject(new Error('no audio addressing to fetch the init from'));
-        return fetch(this._sf.aInitUrl, { cache: 'no-store' }).then(function (r) {
+        const url = this._sf.aInitUrl;
+        return fetch(url, { cache: 'no-store' }).then(function (r) {
             if (!r.ok) throw new Error('audio init HTTP ' + r.status);
             return r.arrayBuffer();
         }).then(function (ab) {
             if (self.destroyed) return;
             self._sfInitFails = 0;
             self._onFrag({ request: { mediaType: 'audio', type: 'InitializationSegment', selfFetched: true,
-                                      representationId: '0' }, response: ab });
+                                      representationId: '0', url: url }, response: ab });
         });
     }
 
     _sfEnsure(elT) {
         const sf = this._sf;
-        if (sf.segs && sf.segs.length) {
+        // A timeline with no entries is a live encoder that has not written
+        // its first segment yet, not an @duration grid: taken for a grid
+        // with no duration, it stopped the sweep and every read of the
+        // manifest after it, and an encoder restart left the sound silent
+        // for good (tests/player-audio, live-restart-no-init).
+        if (sf.timeline || (sf.segs && sf.segs.length)) {
             // real timeline: exact t and d per segment, no grid to drift off
             // From the segment that ends up to 0.5 s before the playhead: a
             // start or seek within 0.5 s of a segment's start then asks for
@@ -965,21 +1437,51 @@ export default class SegmentAudioFeed {
             // _coldStartWait; bounded by COLD_FRONT_WAIT_S). Further in, the
             // front a cold decode discards (COLD_DISCARD_SMP, then
             // COLD_FADE_S) lies before the playhead and is never played.
+            // While the picture still plays a run the manifest no longer
+            // lists (an encoder restart, _showNewestEpoch), its playhead is a
+            // time on the old timeline and says nothing about the new one:
+            // the new run's opening is fetched instead (NEW_RUN_OPENING_S).
+            const opening = this.playEpoch !== this.epoch;
+            const from = opening ? -Infinity : elT - 0.5;
+            const to = opening ? (sf.segs.length ? sf.segs[0].t : 0) + NEW_RUN_OPENING_S : elT + HORIZON_S;
             for (let i = 0; i < sf.segs.length; i++) {
                 const g = sf.segs[i];
-                if (g.t + g.d < elT - 0.5) continue;
-                if (g.t > elT + HORIZON_S) break;
+                if (g.t + g.d < from) continue;
+                if (g.t >= to) break;
                 this._sfFetch(g.n, g.t, g.d);
             }
+            if (opening) this._sfEnsureOldRun(elT, sf);
             // live: the snapshot's timeline ends at the edge it was fetched
-            // at, so refresh once the horizon reaches the last known segment
-            const last = sf.segs[sf.segs.length - 1];
-            if (elT + HORIZON_S > last.t + last.d - MPD_REFRESH_LEAD_S
-                && performance.now() - (sf.at || 0) > MPD_REFRESH_MIN_MS
-                && this.mp && !this._sfRefreshing) {
-                this._sfRefreshing = true;
+            // at, so it is read again (see MPD_REFRESH_LEAD_S): every
+            // refreshMs while it is live and declares how often it changes,
+            // otherwise once the horizon reaches the last known segment; and
+            // at once when the playhead lies before its first segment, where
+            // a move to a restarted encoder's new run puts it once the old
+            // run's window has slid. Paced by when the last read ended,
+            // whatever came of it (_selfFetchSetup); after a failed
+            // one the backoff retry (_sfRetry) sends the next, and the sweep
+            // waits for it: paced by the last snapshot taken instead, a
+            // manifest outage left a read due on every pump, beside the
+            // backoff, and the failures that open the breaker piled up in
+            // about 2.4 s.
+            const last = sf.segs.length ? sf.segs[sf.segs.length - 1] : null;
+            const age = performance.now() - (this._sfReadAt || 0);
+            const due = (sf.poll || !last || elT + HORIZON_S > last.t + last.d - MPD_REFRESH_LEAD_S) && age >= sf.refreshMs;
+            const waiting = this._sfLoading || !!this._sfRetry;
+            // and the pump wakes when the next read is due, not at the next
+            // timer pump up to PUMP_MS later: read on the ticks, PT2S came
+            // to every 2.5 s, and a restart whose second segment was found
+            // that much later started its sound 0.6 s after the picture
+            // (tests/player-audio, live-restart-mid-decode with the restart
+            // moved to 13.5 s)
+            if (sf.poll && !due && !waiting) this._deadlineIn((sf.refreshMs - age) / 1000);
+            const before = sf.dynamic && !!last && elT < sf.segs[0].t - 1 && age > MPD_REFRESH_FLOOR_MS;
+            if ((due || before) && this.mp && !waiting) {
+                // sent from a timer of its own, not from inside this pass;
+                // _sfLoading holds the place meanwhile
+                this._sfLoading = true;
                 const self = this;
-                setTimeout(function () { self._sfRefreshing = false; self._selfFetchSetup(self.mp); }, 0);
+                setTimeout(function () { self._sfLoading = false; if (!self.destroyed) self._selfFetchSetup(self.mp); }, 0);
             }
             return;
         }
@@ -1036,12 +1538,34 @@ export default class SegmentAudioFeed {
         }
     }
 
-    _sfOnVideoFrag(r) {
-        if (!this._sf || !r.url) return;
-        const m = String(r.url).match(this._sf.vNumberRe);
-        if (!m) return;
-        const n = parseInt(m[1], 10) + this._sf.dN;
-        this._sfFetch(n, r.startTime, r.duration);
+    // THE OLD RUN'S PLAYOUT. Until the picture moves to a restarted
+    // encoder's new run it plays the old run from its buffer, which holds up
+    // to the last segment the old run published (dash.js fetches ahead by
+    // its own buffer targets; an iPhone played 12 to 14 s of it). The feed
+    // goes on fetching the old run's segments up to HORIZON_S ahead of the
+    // playhead from the last snapshot of that run, as it did before it
+    // read the restart; it used to stop there, and what it had fetched by
+    // then ended before the playout did (tests/player-audio,
+    // live-restart-late-rejoin). An origin whose encoders all write into
+    // one directory under the same names, as earshot's do, still serves the
+    // old run's segment n until the new run writes its own n, and the old
+    // run's playhead is ahead of the new run's edge by where it stood when
+    // the restart came. A number the new run's snapshot lists, or the next
+    // two it may write before the next read, may already be the new run's,
+    // and is not asked for.
+    _sfEnsureOldRun(elT, sf) {
+        const old = this._oldSf;
+        if (!old || old.epoch !== this.playEpoch || !old.segs) return;
+        const newLast = sf.segs && sf.segs.length ? sf.segs[sf.segs.length - 1].n : sf.aStart - 1;
+        for (let i = 0; i < old.segs.length; i++) {
+            const g = old.segs[i];
+            if (g.t + g.d < elT - 0.5) continue;
+            if (g.t >= elT + HORIZON_S) break;
+            if (g.n <= newLast + 2) continue;
+            const had = this.segs.get(this._key(old.epoch, g.t));
+            if (had && (had.entry || had.buf || this._downloading(had))) continue;   // one on its way when a rebase cleared asked is not sent twice
+            this._sfFetch(g.n, g.t, g.d, old);
+        }
     }
 
     // FORGET WHAT WE HAVE ALREADY ASKED FOR. A record's asked exists so a segment
@@ -1085,8 +1609,13 @@ export default class SegmentAudioFeed {
         return null;
     }
 
-    _sfFetch(n, t, dur) {
-        const epochAtStart = this.epoch;
+    // Downloads segment n of a run, at media time t for dur seconds, and
+    // takes it into the ring (_onFrag). sf: the snapshot that addresses it,
+    // the one in hand unless given; its run is the one the bytes are filed
+    // under.
+    _sfFetch(n, t, dur, sf) {
+        sf = sf || this._sf;
+        const epochAtStart = sf.epoch;
         if (this._askedSeg(epochAtStart, n)) return;
         const sg = this._segAt(epochAtStart, t, dur);
         sg.n = n;
@@ -1098,7 +1627,7 @@ export default class SegmentAudioFeed {
         sg.fetches++;
         let settled = false;
         const settle = function () { if (!settled) { settled = true; sg.fetches--; } };
-        const url = this._sf.aMedia(n);
+        const url = sf.aMedia(n);
         let fromCache = false;
         fetch(url, { cache: 'no-store' }).then(function (resp) {
             if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -1107,12 +1636,17 @@ export default class SegmentAudioFeed {
         }).then(function (ab) {
             settle();
             if (self.destroyed) return;
-            // a rebase landed while this was in flight: these bytes belong to
-            // the old timeline and must not enter the new epoch's ring
-            if (epochAtStart !== self.epoch) { self._dropIfEmpty(sg); return; }
+            // Filed under the run it was asked for, also when a restart was
+            // read while it was on its way: the picture plays the old run
+            // from its buffer until it moves, and the old run's sound for the
+            // rest of that is what was asked for last. Dropped, the playout's
+            // last second or so was silent (tests/player-audio,
+            // live-restart-late-rejoin). Not once the picture has left that
+            // run.
+            if (epochAtStart < self.playEpoch) { self._dropIfEmpty(sg); return; }
             self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
-                                      representationId: '0', startTime: t, duration: dur,
-                                      last: self._sf != null && n === self._sf.lastN,
+                                      representationId: '0', startTime: t, duration: dur, epoch: epochAtStart,
+                                      last: n === sf.lastN,
                                       url: url, fromCache: fromCache },
                            response: ab });
         }).catch(function (err) {
@@ -1151,7 +1685,7 @@ export default class SegmentAudioFeed {
         // it: the segments dash.js loads for the element are what a probe on
         // the Chromium route decodes, a self-fetched one is the probe's own,
         // and a new init or edit list must not be missed. It asks for nothing
-        // more meanwhile (no self-fetch keyed to the video, no pump).
+        // more meanwhile (no pump).
         if (this.destroyed || this._permanent) return;
         if (!e || e.error || !e.response || !e.request) return;
         const r = e.request;
@@ -1164,14 +1698,12 @@ export default class SegmentAudioFeed {
         // match what it actually displays. One that applies it (Firefox,
         // Chromium from M159) needs no shift; _applyShift decides by the
         // engine's measured behaviour.
-        if (this.selfFetchAudio && (r.mediaType || '') === 'video' && r.type === 'MediaSegment') {
-            if (!this.degraded) this._sfOnVideoFrag(r);
-            // fall through: video media frags carry nothing else the feed wants
-        }
         if ((r.mediaType || '') === 'video' && r.type === 'InitializationSegment') {
             if (this.selfFetchAudio && this._sf && this.mp) {
-                // encoder restart rebases the timeline: re-read MPD and init
-                this._sf = null;
+                // An encoder restart rebases the timeline: read the manifest
+                // and the init again. The snapshot in hand stays, both for
+                // the rebase test to compare against (_sfLoad) and for the
+                // fetches until the new one is in.
                 this._selfFetchSetup(this.mp);
             }
             const edit = this._parseElst(new Uint8Array(e.response));
@@ -1196,25 +1728,46 @@ export default class SegmentAudioFeed {
 
         if (r.type === 'InitializationSegment') {
             const bytes = new Uint8Array(e.response.slice(0));
-            const prev = this.inits.get(rep);
-            if (prev && !this._bytesEqual(prev.bytes, bytes)) {
-                // a different init on the same representation is an encoder
-                // restart: new epoch, old entries stay playable until the
-                // element itself rebases
+            let prev = null;
+            this.inits.forEach(function (v) { if (v.rep === rep && (!prev || v.epoch > prev.epoch)) prev = v; });
+            // A different init on the same representation is an encoder
+            // restart: a new epoch, whose sound the picture gets once it is
+            // on the new run (_followPicture). Not when the newest init is of an older
+            // epoch than the current one: a manifest read has started this
+            // epoch already (_sfLoad), and this is its init.
+            const bumped = !!prev && !this._sameBytes(prev.bytes, bytes) && prev.epoch === this.epoch;
+            if (bumped) {
                 this.epoch++;
                 this.counters.epochBumps++;
                 this._lastEpochBumpAt = performance.now();
+                // a manifest read may show this restart next (_sfLoad)
+                this._initBumpAt = performance.now();
+                // the snapshot in hand, if any, was read before the restart
+                this._epochFrom = this._sf ? this._sf.sentAt : -Infinity;
             }
-            this.inits.set(rep, { bytes: bytes, epoch: this.epoch, timecodeScale: this._parseTimecodeScale(bytes) });
+            // each epoch keeps its own init, which decodes its chunks
+            this.inits.set(this.epoch + ':' + rep, { bytes: bytes, epoch: this.epoch, rep: rep, url: r.url || null,
+                                                     timecodeScale: this._parseTimecodeScale(bytes) });
+            if (bumped) {
+                // no manifest says where the old run began on this route
+                this._oldRunFirstT = null;
+                this._afterRebase();
+            }
             return;
         }
         if (r.type !== 'MediaSegment') return;
         if (typeof r.startTime !== 'number' || !isFinite(r.startTime)) return;
 
+        // a self-fetched segment says which run it was asked for (_sfFetch),
+        // and dash.js's request says it by its availabilityStartTime
+        // (_epochOfRequest)
+        const epoch = typeof r.epoch === 'number' ? r.epoch : this._epochOfRequest(r);
+        // nothing of a run the picture has left is taken (_showNewestEpoch)
+        if (epoch < this.playEpoch) return;
         this.sawAudioFrag = true;
         this.lastFragAt = performance.now();
         const entry = {
-            epoch: this.epoch,
+            epoch: epoch,
             t: r.startTime,
             dur: (typeof r.duration === 'number' && isFinite(r.duration) && r.duration > 0) ? r.duration : 5,
             bytes: new Uint8Array(e.response.slice(0)),
@@ -1267,7 +1820,43 @@ export default class SegmentAudioFeed {
         this._pump();
     }
 
-    // Every byte compared (_bytesEqual samples, for init segments).
+    // THE RUN A SEGMENT DASH.JS LOADED BELONGS TO. dash.js takes a new
+    // manifest for its loads only after it has synchronised its clock
+    // (STREAMS_COMPOSED), well after it fired 'manifestLoaded' and the feed
+    // read the manifest and took the restart (_onManifestLoaded), and a load
+    // of the old run sent before that can land later still. Filed under the
+    // newest run, such a segment was lost to the old run's playout under a
+    // picture still playing it, 2 s of silence, and it stretched what the
+    // new run seemed to cover to the old playhead, so that a small seek
+    // there was taken for the move (_landedOnNewest) and the rest of the
+    // playout went silent (tests/player-audio,
+    // chromium-live-restart-old-run-in-flight). dash.js 4.7.4 sets the
+    // request's availabilityStartTime (a Date) to the run's
+    // availabilityStartTime plus the segment's end, less the
+    // Representation's availabilityTimeOffset (getSegment and
+    // _calcAvailabilityTimeFromPresentationTime in dash.all.debug.js), so
+    // taking the segment's end off gives the run, which is matched against
+    // the runs the feed has read, as runs are told apart (_astMove). A
+    // request without it, or of a run the feed has not read yet, goes to
+    // the newest run.
+    _epochOfRequest(r) {
+        const a = r.availabilityStartTime;
+        const reqMs = a instanceof Date ? a.getTime() : (typeof a === 'number' ? a : NaN);
+        if (!isFinite(reqMs) || !isFinite(r.duration)) return this.epoch;
+        const astMs = reqMs - (r.startTime + r.duration) * 1000;
+        const tolMs = SegmentAudioFeed._runTolMs(this._sf, null);
+        let best = null;
+        for (let i = 0; i < this._astRuns.length; i++) {
+            const d = Math.abs(this._astRuns[i].astMs - astMs);
+            if (d < tolMs && (!best || d < best.d)) best = { d: d, epoch: this._astRuns[i].epoch };
+        }
+        return best ? best.epoch : this.epoch;
+    }
+
+    // Every byte compared. Inits were compared by every 16th byte and the
+    // last 16, which took an init that differs elsewhere (another creation
+    // time in mvhd) for the same one, and a restart on the Chromium route
+    // for none (tests/player-audio, chromium-live-restart).
     _sameBytes(a, b) {
         if (a === b) return true;
         if (!a || !b || a.byteLength !== b.byteLength) return false;
@@ -1275,12 +1864,6 @@ export default class SegmentAudioFeed {
         return true;
     }
 
-    _bytesEqual(a, b) {
-        if (a.byteLength !== b.byteLength) return false;
-        for (let i = 0; i < a.byteLength; i += 16) if (a[i] !== b[i]) return false;
-        for (let i = a.byteLength - 16; i < a.byteLength; i++) if (i >= 0 && a[i] !== b[i]) return false;
-        return true;
-    }
 
     // ---- WebM parsing (trim inputs only; never used for placement) ---------
 
@@ -1470,7 +2053,8 @@ export default class SegmentAudioFeed {
         let slotKept = false;
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
-            if (entry.t + entry.dur <= lo || entry.t > hi) continue;
+            // only the run the picture shows: the playhead is a time on its timeline
+            if (entry.epoch !== this.playEpoch || entry.t + entry.dur <= lo || entry.t > hi) continue;
             const sg = entry.seg;
             if (sg.phase === 'refetch') { slotKept = this.anchor !== null; continue; }
             if (slotKept && this._decoding >= 1) return;
@@ -1531,6 +2115,27 @@ export default class SegmentAudioFeed {
             sg.waitEnded = false;
             this._decodeChunk(entry, prev);
             if (this._decoding >= 2) return;
+        }
+        if (this.playEpoch !== this.epoch) this._decodeOpening();
+    }
+
+    // The new run's opening (NEW_RUN_OPENING_S), decoded with a slot the
+    // run the picture shows has left free, so its sound is ready when the
+    // picture moves there (_sfEnsure fetches it). In order, each behind its
+    // predecessor: one whose predecessor is still on its way waits for it,
+    // as there is no deadline here to decode it cold for.
+    _decodeOpening() {
+        let t0 = Infinity;
+        for (let i = 0; i < this.ring.length; i++)
+            if (this.ring[i].epoch === this.epoch) { t0 = Math.min(t0, this.ring[i].t); }
+        for (let i = 0; i < this.ring.length && this._decoding < 2; i++) {
+            const entry = this.ring[i];
+            if (entry.epoch !== this.epoch || entry.t >= t0 + NEW_RUN_OPENING_S) continue;
+            const sg = entry.seg;
+            if (sg.buf || sg.decodes || sg.phase !== 'due') continue;
+            const prev = sg.alone ? null : this._contiguousPrev(i);
+            if (!prev && entry.t >= JOIN_TOL_S && this._predecessorPending(entry)) continue;
+            this._decodeChunk(entry, prev);
         }
     }
 
@@ -1833,7 +2438,8 @@ export default class SegmentAudioFeed {
             // and these bytes are good: a later failure of new bytes for
             // this chunk gets the whole budget of downloads again
             if (sg.phase !== 'refetch' && sg.entry === entry) sg.tries = 0;
-            if (entry.epoch !== self.epoch && !self._epochVisible(entry.epoch)) { self._dropIfEmpty(sg); return; }
+            // a run the picture has left (_showNewestEpoch)
+            if (entry.epoch < self.playEpoch) { self._dropIfEmpty(sg); return; }
             self.counters.decodes++;
             // The WASM backend decodes without a predecessor whose bytes have
             // already failed there (prevUsed false): a cold decode, stored as
@@ -1848,6 +2454,7 @@ export default class SegmentAudioFeed {
         }).catch(function (err) {
             self._decodeEnded(sg);
             if (self.destroyed) return;
+            if (entry.epoch < self.playEpoch) { self._dropIfEmpty(sg); return; }
             self.counters.decodeFails++;
             // the first few reasons, not every retry: a decode failure's cause
             // is the whole diagnosis and was invisible here until 2026-08-25
@@ -2029,6 +2636,7 @@ export default class SegmentAudioFeed {
         sg.refetchTimer = setTimeout(function () {
             sg.refetchTimer = null;
             if (!self._refetchCurrent(sg, id)) return;
+            if (self._overwrittenByNewRun(entry)) { self._markBad(entry, sg); self._pump(); return; }
             let url = entry.url;
             if (sg.bust) url += (url.indexOf('?') < 0 ? '?' : '&') + 'refetch='
                 + Math.round(performance.now()).toString(36) + '-' + sg.tries;
@@ -2055,9 +2663,15 @@ export default class SegmentAudioFeed {
 
     _onRefetched(entry, sg, id, bytes, fromCache, err) {
         if (!this._refetchCurrent(sg, id)) return;
-        // a timeline rebased since: these bytes belong to the old one, and
-        // the chunk is left to be decoded from the bytes it has
-        if (entry.epoch !== this.epoch) { this._setPhase(sg, sg.buf ? 'done' : 'due'); return; }
+        // A run the picture still plays, though a newer one has been read
+        // since (the old run's playout), keeps its downloads again: a
+        // damaged segment of the playout is repaired as any other. Not
+        // once the picture has left that run, and not when the new run may
+        // have written its own segment under that name while this one was
+        // on its way (_overwrittenByNewRun): these bytes may be the new
+        // run's, and the chunk is given up.
+        if (entry.epoch < this.playEpoch) { this._markBad(entry, sg); return; }
+        if (this._overwrittenByNewRun(entry)) { this._markBad(entry, sg); this._pump(); return; }
         // The sound was handed over meanwhile: new bytes are taken (a probe
         // may decode them), and the chunk stays given up otherwise, without
         // a strike or a download again, so a probe does not decode the bytes
@@ -2066,7 +2680,7 @@ export default class SegmentAudioFeed {
             if (!err && bytes && !this._sameBytes(sg.bad, bytes))
                 this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: entry.t, duration: entry.dur,
-                                          last: entry.last, url: entry.url, fromCache: fromCache },
+                                          epoch: entry.epoch, last: entry.last, url: entry.url, fromCache: fromCache },
                                response: bytes.buffer });
             else this._setPhase(sg, 'failed');
             return;
@@ -2089,8 +2703,25 @@ export default class SegmentAudioFeed {
         }
         this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                   representationId: '0', startTime: entry.t, duration: entry.dur,
-                                  last: entry.last, url: entry.url, fromCache: fromCache },
+                                  epoch: entry.epoch, last: entry.last, url: entry.url, fromCache: fromCache },
                        response: bytes.buffer });
+    }
+
+    // Whether the origin may now serve a newer run's segment under the name
+    // of this older run's one. Earshot's encoders all write into one
+    // directory under the same names, numbered from 1 on the same 2 s grid,
+    // so the old run's segment at t stays on the origin only until the new
+    // run writes its own at t. As _sfEnsureOldRun reckons it: anything up to
+    // what the newest run's snapshot lists, and two segments past that, which
+    // it may have written before the next read. Without a snapshot of the
+    // newest run it cannot be told, and the name is taken as overwritten.
+    _overwrittenByNewRun(entry) {
+        if (entry.epoch >= this.epoch) return false;
+        const sf = this._sf;
+        if (!sf || sf.epoch !== this.epoch || !sf.segs) return true;
+        const last = sf.segs.length ? sf.segs[sf.segs.length - 1] : null;
+        const listedEnd = last ? last.t + last.d : 0;
+        return entry.t < listedEnd + 2 * (sf.segDur || entry.dur);
     }
 
     _initFor(epoch) {
@@ -2101,12 +2732,6 @@ export default class SegmentAudioFeed {
         // an encoder restart when the URL is unchanged
         this.inits.forEach(function (v) { if (!found || v.epoch > found.epoch) found = v; });
         return found;
-    }
-
-    _epochVisible(epoch) {
-        // an epoch is still interesting while any of its content could play
-        for (let i = 0; i < this.ring.length; i++) if (this.ring[i].epoch === epoch) return true;
-        return false;
     }
 
     _storeDecoded(entry, prev, init, ab, key, silencedSmp) {
@@ -2218,13 +2843,35 @@ export default class SegmentAudioFeed {
     // all. A window that merely slid forward is the normal live case and must
     // NOT bump the epoch. Manifests with no SegmentTimeline (@duration grids)
     // have no mapping to compare, so they keep the original window test.
+    // A live manifest of another run is a new timeline as well
+    // (_astMove): ffmpeg's dash muxer sets availabilityStartTime once, at
+    // its first packet (libavformat/dashenc.c in 7.1). On earshot this is
+    // the rule that finds a restart before the old run's window has slid:
+    // both runs number from 1 and list the same times, and the mapping
+    // cannot tell them apart until the new run's list is shorter than the
+    // old one's (tests/player-audio, live-restart-unslid). An earlier one
+    // that the feed has taken before is an older manifest, which _sfLoad
+    // does not take.
     _isRebased(prevSf, next) {
         if (!prevSf) return false;
         const a = prevSf.segs, b = next.segs;
+        if (prevSf.dynamic && next.dynamic) {
+            const move = SegmentAudioFeed._astMove(prevSf, next);
+            if (move === 1 || move === -1) return true;
+        }
+        // A live timeline that listed segments and lists none: a slide never
+        // empties it, an encoder that has just started again has written
+        // nothing yet (tests/player-audio, live-restart-no-init).
+        if (next.timeline && a && a.length && b && !b.length) return true;
         if (!a || !a.length || !b || !b.length)
             return prevSf.aStart !== next.aStart
                 || Math.abs((prevSf.p0 || 0) - (next.p0 || 0)) > 0.5;
         if (next.aStart < prevSf.aStart) return true;
+        // The newest segment number went back. A slide only ever adds
+        // newer ones; a restart before the old window slid keeps startNumber
+        // 1 and the same times for the numbers both list, which the test
+        // below cannot tell from no change (live-restart-twice).
+        if (b[b.length - 1].n < a[a.length - 1].n) return true;
         const was = new Map();
         for (let i = 0; i < a.length; i++) was.set(a[i].n, a[i].t);
         let shared = 0;
@@ -2245,8 +2892,9 @@ export default class SegmentAudioFeed {
     // not a stream with a bad segment in it.
     _strike() {
         const now = performance.now();
-        // strikes right after an epoch bump are restart debris, not a decoder
-        // problem; do not let them degrade the session
+        // strikes right after an epoch bump, or right after the picture
+        // moved onto the new run (_showNewestEpoch), are restart debris,
+        // not a decoder problem; do not let them degrade the session
         // (only a real bump: the page's start is not one, or a decoder that
         // fails from the first segment was given ten free seconds)
         if (this._lastEpochBumpAt !== undefined && now - this._lastEpochBumpAt < 10000) return false;
@@ -2284,6 +2932,7 @@ export default class SegmentAudioFeed {
             this.counters.resyncs++;
             console.log('SegmentAudioFeed: clock jumped back ' + (this._lastPumpT - nowT).toFixed(2)
                 + 's with no seek event (loop rewind); rebuilding');
+            this._noteJump(el, false);
             this._forgetFetched();
             this._lastPumpT = nowT;
             if (this.degraded) { if (this._holding) this._flush(RAMP_S); return; }
@@ -2362,6 +3011,8 @@ export default class SegmentAudioFeed {
             this.outputLatency = this.ctx.outputLatency || this.ctx.baseLatency || 0;
 
         this._watchClock(el);
+        // after an encoder restart, whether the picture is on the new run yet
+        this._followPicture(true);
 
         // A paused element loads nothing on either route, so paused time must
         // not count against the no-fragments watchdog: pressing play in a tab
@@ -2373,7 +3024,7 @@ export default class SegmentAudioFeed {
         // buffer within seconds and then never loads again; the clock-driven
         // sweep also covers seeks and the live edge (a 404 on a segment not
         // yet available is retried by the next sweep).
-        if (this.selfFetchAudio && this._sf && this._sf.segDur && !el.paused)
+        if (this.selfFetchAudio && this._sf && (this._sf.segDur || this._sf.timeline) && !el.paused)
             this._sfEnsure(el.currentTime);
 
         // watchdog: an advancing element with no audio fragments means the tap
@@ -2414,9 +3065,10 @@ export default class SegmentAudioFeed {
                 // rejoin only with a real cushion, never glitch straight back
                 let depth = 0;
                 const ph = el.currentTime;
+                const pe = this.playEpoch;
                 this.segs.forEach(function (sg) {
                     const rec = sg.buf;
-                    if (rec && rec.t + rec.dur > ph) depth += (rec.t + rec.dur) - Math.max(rec.t, ph);
+                    if (rec && sg.epoch === pe && rec.t + rec.dur > ph) depth += (rec.t + rec.dur) - Math.max(rec.t, ph);
                 });
                 if (depth < REJOIN_DEPTH_S) { this._ensureDecoded(ph); return; }
             }
@@ -2465,19 +3117,20 @@ export default class SegmentAudioFeed {
             }
             if (covered < MIN_START_AHEAD_S) {
                 // how far the stream has more to offer: the ring, and the
-                // fetches of this epoch on their way (a run that starts with
-                // the ring short, after a hand-back or a seek, has asked for
+                // fetches on their way for the run the picture is on (a run
+                // that starts with the ring short, after a hand-back or a
+                // seek, has asked for
                 // the rest a moment ago; without them it took the ring's end
                 // for the stream's and started on the one chunk in hand)
                 let ringMax = -Infinity;
                 for (let i = 0; i < this.ring.length; i++)
-                    ringMax = Math.max(ringMax, this.ring[i].t + this.ring[i].dur);
+                    if (this.ring[i].epoch === this.playEpoch) ringMax = Math.max(ringMax, this.ring[i].t + this.ring[i].dur);
                 for (const p of this.segs.values())
-                    if (p.epoch === this.epoch && this._downloading(p)) ringMax = Math.max(ringMax, p.t + p.dur);
+                    if (p.epoch === this.playEpoch && this._downloading(p)) ringMax = Math.max(ringMax, p.t + p.dur);
                 // more is coming: wait, unless what comes next is a chunk that
                 // has failed for good, which will never fill the gap
                 const nextFailed = this.ring.some(function (c) {
-                    return c.epoch === this.epoch && Math.abs(c.t - tScan) <= JOIN_TOL_S
+                    return c.epoch === this.playEpoch && Math.abs(c.t - tScan) <= JOIN_TOL_S
                         && c.seg.phase === 'failed';
                 }, this);
                 if (ringMax > tScan + 0.05 && !nextFailed) return;
@@ -2622,7 +3275,16 @@ export default class SegmentAudioFeed {
             // hole handling: if a later chunk exists, jump the junction to it
             // (time-addressed silence exactly spanning the hole); never butt-
             // chain across a hole or all later audio slides off sync
-            let later = this._decodedAfter(this.nextT + JOIN_TOL_S, this.nextT + HORIZON_S);
+            // Searched up to HORIZON_S past the playhead as well as past the
+            // junction: a junction the clock has left behind (the chain ran
+            // out where the stream had nothing more to give, and no pump saw
+            // its last node end inside the underrun floor) otherwise looked
+            // only up to HORIZON_S past where it stopped, and never found the
+            // sound where playback had got to: it waited there for good,
+            // silent while it reported 'running' (tests/player-audio,
+            // live-manifest-outage-long, after the manifest was back).
+            const reach = Math.max(this.nextT, playhead) + HORIZON_S;
+            let later = this._decodedAfter(this.nextT + JOIN_TOL_S, reach);
             // Never jump over a chunk that is in the ring but not decoded yet:
             // the jump would leave it behind the junction and it would never
             // play. Its wait for a warm predecessor ends here, so it decodes
@@ -2640,7 +3302,7 @@ export default class SegmentAudioFeed {
             // wait for its predecessor ended here; a fetch still in flight
             // ends none, and once it lands it waits for its predecessor until
             // its own cold deadline (_ensureDecoded).
-            const bound = later ? later.t : this.nextT + HORIZON_S;
+            const bound = later ? later.t : reach;
             const inFlight = this._fetchPendingAfter(this.nextT + JOIN_TOL_S, bound);
             const pending = this._undecodedAfter(this.nextT + JOIN_TOL_S,
                 inFlight !== null ? inFlight : bound);
@@ -2723,11 +3385,16 @@ export default class SegmentAudioFeed {
         return true;
     }
 
+    // The queries the scheduler places sound by (_decodedAt to
+    // _decodedAfter) match by media time, so they read only the run the
+    // picture shows (playEpoch): another run's chunks at the same times are
+    // another run's sound.
     _decodedAt(mediaT) {
         let bestKey = null, bestRec = null;
+        const pe = this.playEpoch;
         this.segs.forEach(function (sg, key) {
             const rec = sg.buf;
-            if (rec && mediaT >= rec.t && mediaT < rec.t + rec.dur) { bestKey = key; bestRec = rec; }
+            if (rec && sg.epoch === pe && mediaT >= rec.t && mediaT < rec.t + rec.dur) { bestKey = key; bestRec = rec; }
         });
         return bestKey ? { key: bestKey, rec: bestRec } : null;
     }
@@ -2743,9 +3410,10 @@ export default class SegmentAudioFeed {
     // PAST the chunk, so it can step over it; see the progress guard there.
     _decodedNear(mediaT) {
         let found = null;
+        const pe = this.playEpoch;
         this.segs.forEach(function (sg) {
             const rec = sg.buf;
-            if (rec && Math.abs(rec.t - mediaT) <= JOIN_TOL_S) found = rec;
+            if (rec && sg.epoch === pe && Math.abs(rec.t - mediaT) <= JOIN_TOL_S) found = rec;
         });
         return found;
     }
@@ -2757,7 +3425,7 @@ export default class SegmentAudioFeed {
     _decodePendingAt(mediaT) {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
-            if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
+            if (entry.epoch !== this.playEpoch || Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
             if (entry.seg.buf || this._failedOnce(entry.seg)) continue;
             return true;
         }
@@ -2783,31 +3451,31 @@ export default class SegmentAudioFeed {
     _retryPendingAt(mediaT) {
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
-            if (Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
+            if (entry.epoch !== this.playEpoch || Math.abs(entry.t - mediaT) > JOIN_TOL_S) continue;
             const sg = entry.seg;
             if ((sg.faulted || sg.alone) && sg.phase !== 'failed' && sg.phase !== 'refetch' && !sg.buf) return true;
         }
         return false;
     }
 
-    // True when a fetch of the current epoch that starts at mediaT is in flight.
+    // True when a fetch of the run the picture shows that starts at mediaT is in flight.
     _fetchPendingAt(mediaT) {
         for (const p of this.segs.values())
-            if (p.epoch === this.epoch && this._downloading(p) && Math.abs(p.t - mediaT) <= JOIN_TOL_S) return true;
+            if (p.epoch === this.playEpoch && this._downloading(p) && Math.abs(p.t - mediaT) <= JOIN_TOL_S) return true;
         return false;
     }
 
-    // The start of the earliest fetch of the current epoch in flight that
-    // starts in (fromT, toT), or null.
+    // The start of the earliest fetch of the run the picture shows in
+    // flight that starts in (fromT, toT), or null.
     _fetchPendingAfter(fromT, toT) {
         let first = null;
         for (const p of this.segs.values())
-            if (p.epoch === this.epoch && this._downloading(p) && p.t > fromT && p.t < toT
+            if (p.epoch === this.playEpoch && this._downloading(p) && p.t > fromT && p.t < toT
                 && (first === null || p.t < first)) first = p.t;
         return first;
     }
 
-    // The earliest ring chunk of the current epoch starting in (fromT, toT) with
+    // The earliest ring chunk of the run the picture shows starting in (fromT, toT) with
     // no decoded form yet that is still to be decoded, or null: not one given
     // up, and not one waiting for a download (_fetchPendingAfter finds that
     // one). A chunk to be decoded once more after a failure counts: jumping
@@ -2818,7 +3486,7 @@ export default class SegmentAudioFeed {
         let first = null;
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
-            if (entry.epoch !== this.epoch || entry.t <= fromT || entry.t >= toT) continue;
+            if (entry.epoch !== this.playEpoch || entry.t <= fromT || entry.t >= toT) continue;
             const sg = entry.seg;
             if (sg.buf || sg.phase === 'failed' || sg.phase === 'refetch') continue;
             if (!first || entry.t < first.t) first = entry;
@@ -2828,9 +3496,10 @@ export default class SegmentAudioFeed {
 
     _decodedAfter(fromT, toT) {
         let found = null;
+        const pe = this.playEpoch;
         this.segs.forEach(function (sg) {
             const rec = sg.buf;
-            if (rec && rec.t > fromT && rec.t < toT && (!found || rec.t < found.t)) found = rec;
+            if (rec && sg.epoch === pe && rec.t > fromT && rec.t < toT && (!found || rec.t < found.t)) found = rec;
         });
         return found;
     }
@@ -3288,7 +3957,7 @@ export default class SegmentAudioFeed {
         // bytes failed stays a hole, and the junction is better where it is
         const self = this;
         const fill = this.ring.some(function (c) {
-            return c.epoch === self.epoch && Math.abs(c.t - last.endT) <= JOIN_TOL_S
+            return c.epoch === self.playEpoch && Math.abs(c.t - last.endT) <= JOIN_TOL_S
                 && c.seg.phase !== 'failed' && c.seg.phase !== 'refetch';
         });
         if (!fill) return;
@@ -3379,7 +4048,7 @@ export default class SegmentAudioFeed {
         let best = null;
         for (let i = 0; i < this.ring.length; i++) {
             const c = this.ring[i];
-            if (c.epoch !== this.epoch || c.t + c.dur <= target) continue;
+            if (c.epoch !== this.playEpoch || c.t + c.dur <= target) continue;
             if (!best || c.t < best.t) best = c;
         }
         return best;
@@ -3605,28 +4274,25 @@ export default class SegmentAudioFeed {
     }
 
     _prune(playhead) {
-        // encoded ring: window around the playhead; epoch-scoped so a detected
-        // restart never loses the new run's bytes (dash.js fetches once)
+        // encoded ring: window around the playhead, on the run the picture
+        // shows. A newer run's chunks (downloaded after the manifest showed
+        // an encoder restart, while the picture still plays the old run) are
+        // on another timeline, which the playhead says nothing about: the
+        // earliest NEWER_KEEP of them are kept, the new run's opening that
+        // the picture is expected to move to (NEW_RUN_OPENING_S), each
+        // holding its compressed bytes (~312 kB per audio segment here).
+        // Older runs are dropped when the picture leaves them
+        // (_showNewestEpoch), and a run between the two, which the manifest
+        // no longer lists and the picture can no longer reach, here.
         const lo = playhead - RING_BACK_S, hi = playhead + RING_AHEAD_S;
-        // BOUNDED, not exempt. Entries from a previous epoch stay playable while
-        // the element finishes crossing the discontinuity, but they used to be
-        // exempt from age-pruning outright, and each one retains its compressed
-        // bytes (~312 kB per audio segment here). One bump therefore leaked the
-        // whole ring for the rest of the session. Keep the epoch immediately
-        // before this one, and only the newest STALE_KEEP entries of it;
-        // anything older can no longer be reached by a playhead that has moved on.
-        const prevEpoch = this.epoch - 1;
-        const STALE_KEEP = 8;
-        let staleTotal = 0;
-        for (let i = 0; i < this.ring.length; i++)
-            if (this.ring[i].epoch === prevEpoch) staleTotal++;
-        // the ring is time-ascending, so "newest" is the tail of that run
-        let staleSeen = 0;
+        const pe = this.playEpoch;
+        const NEWER_KEEP = 8;
+        // the ring is time-ascending, so the earliest come first
+        let newerSeen = 0;
         const self = this;
         this.ring = this.ring.filter(function (c) {
-            const keep = c.epoch !== self.epoch
-                ? c.epoch === prevEpoch && ++staleSeen > staleTotal - STALE_KEEP
-                : (c.t + c.dur) >= lo && c.t <= hi;
+            const keep = c.epoch === pe ? (c.t + c.dur) >= lo && c.t <= hi
+                : c.epoch === self.epoch && ++newerSeen <= NEWER_KEEP;
             if (!keep) self._dropBytes(c.seg);
             return keep;
         });
@@ -3640,6 +4306,7 @@ export default class SegmentAudioFeed {
         this.segs.forEach(function (sg) {
             const rec = sg.buf;
             if (!rec || (keepHead && rec.t < HORIZON_S)) return;
+            if (sg.epoch === self.epoch && sg.epoch > pe && sg.entry) return;   // the newest run: kept while its bytes are (above)
             if (rec.t + rec.dur < playhead - 1 || rec.t > playhead + HORIZON_S + 10) {
                 sg.buf = null;
                 sg.faulted = false;

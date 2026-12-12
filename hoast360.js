@@ -49,7 +49,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf57';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf61';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -218,10 +218,104 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
         });
     }
 
+    attachManifestRetry(mediaPlayer);
+
     var h = player.__hoast360;
     if (h && h._useSegmentFeed) h._attachSegmentFeed(mediaPlayer);
     attachDvrSeekClamp(player);
 });
+
+// KEEP A LIVE STREAM'S MANIFEST REFRESHING AFTER A FAILED REFRESH. When a live
+// manifest refresh fails, dash.js reports it as an 'error' event and stops
+// refreshing: it arms its next refresh only after a manifest that loaded. The
+// code is 25 (DOWNLOAD_ERROR_ID_MANIFEST_CODE) when the request and its three
+// retries failed, about 1.5 s in all, and 10
+// (MANIFEST_LOADER_PARSING_FAILURE_ERROR_CODE) when a response arrived but was
+// not a manifest: a captive portal's login page, a proxy's error page sent with
+// status 200, an empty body. Without this, either one left the player on its
+// last manifest for good: the picture ran to the end of the segments it knew
+// and stopped, and a restarted encoder was never seen.
+//
+// The public MediaPlayer.refreshManifest() would be the way back, but upstream
+// (4.7.4, and still 5.3.0) it does nothing after a failed refresh, because the
+// failure leaves ManifestUpdater's in-progress mark set. Our dash.js patch
+// clears it (see ManifestUpdater.onManifestLoaded); when to retry stays here.
+//
+// So ask for a refresh again: first after about the manifest's own update
+// period, then twice as long after each further failure, up to
+// RETRY_MAX_DELAY_S. Each wait is drawn from 0.75 to 1.25 times that, so that
+// viewers whose refreshes failed together do not all come back together. At the
+// cap a viewer makes on average about 4 requests per 11.5 s (one attempt and
+// dash.js's three retries per cycle for code 25, one request for code 10),
+// below the 1 request per 2 s of normal polling. 10 s is the cap because a
+// known manifest holds about LIVE_DELAY_S (30 s) of segments ahead of the
+// playhead: an origin that is back within about 20 s is seen before those run
+// out. One that takes longer may be seen only after the picture has stopped,
+// and the stall watchdog's reload covers that in a visible tab. The next
+// manifest that loads, from this retry or anything else, resets the backoff,
+// and dash.js's own polling takes over again.
+//
+// The retries have no limit, on purpose: a stream that comes back after an hour
+// is still picked up, including in a hidden tab, where the stall watchdog does
+// not act. They end when a manifest loads or the stream is torn down, and once
+// at the cap they cost less than the normal polling of a stream that is up.
+// dash.js's own timer can add one burst on top: a play() during the outage
+// (PLAYBACK_STARTED) arms it, and its failure is not counted here because a
+// retry is already pending. That is one extra refresh per play(), not a loop,
+// so it is left alone.
+//
+// Only for a refresh: both codes also report a FIRST manifest load that failed,
+// and that path stays as it was. The handler therefore acts only once this
+// MediaPlayer has loaded a dynamic manifest, and forgets it when the stream is
+// torn down (reset, dispose, source change).
+function attachManifestRetry(mediaPlayer) {
+    if (!mediaPlayer.on || mediaPlayer.__hoastManifestRetry) return;
+    mediaPlayer.__hoastManifestRetry = true;
+    var MANIFEST_DOWNLOAD_ERROR = 25;   // dash.js Errors.DOWNLOAD_ERROR_ID_MANIFEST_CODE
+    var MANIFEST_PARSE_ERROR = 10;      // dash.js Errors.MANIFEST_LOADER_PARSING_FAILURE_ERROR_CODE
+    var RETRY_MAX_DELAY_S = 10;
+    var liveLoaded = false;   // a dynamic manifest has loaded since the last teardown
+    var updatePeriodS = 2;    // the last manifest's minimumUpdatePeriod
+    var failures = 0;         // refreshes that failed in a row
+    var timer = null;
+
+    function cancel() {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+    }
+
+    mediaPlayer.on('manifestLoaded', function (e) {
+        var mpd = e && e.data;
+        liveLoaded = !!(mpd && mpd.type === 'dynamic');
+        if (mpd && mpd.minimumUpdatePeriod > 0) updatePeriodS = mpd.minimumUpdatePeriod;
+        failures = 0;
+        cancel();
+    });
+    mediaPlayer.on('streamTeardownComplete', function () {
+        liveLoaded = false;
+        failures = 0;
+        cancel();
+    });
+    mediaPlayer.on('error', function (e) {
+        var code = e && e.error && e.error.code;
+        if (code !== MANIFEST_DOWNLOAD_ERROR && code !== MANIFEST_PARSE_ERROR) return;
+        if (!liveLoaded || timer !== null) return;
+        failures++;
+        var baseS = Math.min(Math.max(updatePeriodS, 1), RETRY_MAX_DELAY_S);
+        var delayS = Math.min(RETRY_MAX_DELAY_S, baseS * Math.pow(2, failures - 1));
+        var delayMs = delayS * 1000 * (0.75 + 0.5 * Math.random());
+        console.warn('HOAST360: live manifest refresh failed (code ' + code + ', ' + failures
+            + ' in a row); asking again in ' + (delayMs / 1000).toFixed(1) + ' s');
+        timer = setTimeout(function () {
+            timer = null;
+            if (!liveLoaded) return;
+            try {
+                // A callback is required: without one, refreshManifest() calls
+                // an undefined callback when no source is attached.
+                mediaPlayer.refreshManifest(function () { /* outcome arrives as events */ });
+            } catch (err) { /* player reset in the meantime */ }
+        }, delayMs);
+    });
+}
 
 // TELL VIDEO.JS WHERE LIVE IS. Its live UI (the LIVE button and its dot, the
 // seek bar's right end and 99 % snap, the End key, LiveTracker's first-play

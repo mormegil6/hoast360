@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..5b76877 100644
+index 4ecc55a..b945f7e 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -14173,7 +14173,18 @@ function TimelineSegmentsGetter(config, isDynamic) {
@@ -38,7 +38,28 @@ index 4ecc55a..5b76877 100644
      var list = base.SegmentURL_asArray;
      var time = 0;
      var relativeIdx = -1;
-@@ -29122,15 +29140,25 @@ function MediaSourceController() {
+@@ -16703,8 +16721,18 @@ function ManifestUpdater() {
+   function onManifestLoaded(e) {
+     if (!e.error) {
+       update(e.manifest);
+-    } else if (e.error.code === _core_errors_Errors__WEBPACK_IMPORTED_MODULE_5__["default"].MANIFEST_LOADER_PARSING_FAILURE_ERROR_CODE) {
+-      errHandler.error(e.error);
++    } else {
++      // HOAST360 patch: a refresh that failed is over, so it must not stay
++      // marked as in progress. Upstream leaves isUpdating set, and while it is
++      // set StreamController.refreshManifest() does nothing, so the public
++      // MediaPlayer.refreshManifest() could not restart refreshing after a
++      // failed refresh: it neither loaded nor called its callback. Retrying,
++      // and when, stays with the page (hoast360.js attachManifestRetry).
++      isUpdating = false;
++
++      if (e.error.code === _core_errors_Errors__WEBPACK_IMPORTED_MODULE_5__["default"].MANIFEST_LOADER_PARSING_FAILURE_ERROR_CODE) {
++        errHandler.error(e.error);
++      }
+     }
+   }
+ 
+@@ -29122,15 +29150,25 @@ function MediaSourceController() {
      var hasMediaSource = ('MediaSource' in window);
      var hasManagedMediaSource = ('ManagedMediaSource' in window);
  
@@ -69,7 +90,7 @@ index 4ecc55a..5b76877 100644
      } else if (hasWebKit) {
        mediaSource = new WebKitMediaSource();
        logger.info("Created WebkitMediaSource");
-@@ -29141,10 +29169,17 @@ function MediaSourceController() {
+@@ -29141,10 +29179,17 @@ function MediaSourceController() {
  
    function attachMediaSource(videoModel) {
      var objectURL = window.URL.createObjectURL(mediaSource);
@@ -88,7 +109,7 @@ index 4ecc55a..5b76877 100644
        mediaSource.addEventListener('startstreaming', function () {
          eventBus.trigger(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_3__["default"].MANAGED_MEDIA_SOURCE_START_STREAMING);
        });
-@@ -30453,7 +30488,20 @@ function ScheduleController(config) {
+@@ -30453,7 +30498,20 @@ function ScheduleController(config) {
  
    function _shouldScheduleNextRequest() {
      try {
@@ -110,7 +131,7 @@ index 4ecc55a..5b76877 100644
          return false;
        }
  
-@@ -52826,6 +52874,14 @@ function TextSourceBuffer(config) {
+@@ -52826,6 +52884,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -125,7 +146,7 @@ index 4ecc55a..5b76877 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55038,19 @@ function BoxParser() {
+@@ -54982,6 +55048,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
