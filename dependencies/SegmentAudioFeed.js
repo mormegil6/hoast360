@@ -73,7 +73,7 @@ const HARD_RESYNC_S = 0.100; // |drift| above this: flush and re-anchor
 const FINE_WINDOW_S = 30;    // drift samples the offset is estimated from
 const FINE_MIN_SPAN_S = 5;   // fewer seconds than this: the median of the last few
 const FINE_GAIN = 0.5;       // share of the estimated offset taken out per correction
-const FINE_MAX_SMP = 8;      // largest move per correction, in samples (83 ppm at 2 s chunks)
+const FINE_MAX_SMP = 8;      // largest move per correction, in samples: 167 us, and 83 ppm at one correction per 2 s chunk; audio clocks are within about 50 ppm
 const FINE_EVERY_S = 1.5;    // at most one fine correction per this much context time
 // below this the estimate is left alone: the line through a browser's
 // readings still wanders about 0.25 ms (the render quantum's 0.8 ms spread
@@ -3233,6 +3233,7 @@ export default class SegmentAudioFeed {
                 }
                 this._startNode(next, into, this.nextCtx, into > 0 || this._forceFade);
                 this._forceFade = false;
+                this._finePlaced = true;
                 this.nextT = next.t + next.dur;
                 this.nextCtx += (next.dur - into);
                 continue;
@@ -3556,6 +3557,9 @@ export default class SegmentAudioFeed {
             && whenCtx - preS >= this.ctx.currentTime + 0.005) {
             const cand = this.nodes[this.nodes.length - 1];
             if (Math.abs(cand.endCtx - whenCtx) < 0.001) xfPrev = cand;
+            // a partner further off than that is not a seamless join: a gap
+            // or an overlap at a hard edge, so it gets a fade instead
+            else rampIn = true;
         }
         if (xfPrev) whenCtx -= preS;
         else offsetS += preS;   // no crossfade partner: skip the pre-roll content
@@ -3569,7 +3573,9 @@ export default class SegmentAudioFeed {
         // if the counter ever moves, the log line says where from.
         if (this.nodes.length) {
             const lastEnd = this.nodes[this.nodes.length - 1].endCtx;
-            const overlapS = lastEnd - (rampIn ? when : when + preS);
+            // a crossfaded node starts preS early by design and meets the
+            // previous end at when + preS; any other starts at when
+            const overlapS = lastEnd - (xfPrev ? when + preS : when);
             if (overlapS > 0.002) {
                 this.counters.overlaps = (this.counters.overlaps || 0) + 1;
                 if (this.counters.overlaps <= 3)
@@ -3772,6 +3778,11 @@ export default class SegmentAudioFeed {
     _fineCorrect() {
         const now = this.ctx.currentTime;
         if (this._fineAt != null && now - this._fineAt < FINE_EVERY_S && now >= this._fineAt) return;
+        // at most one correction per chunk placed: while the junction waits
+        // (a late segment, a decode on its way) they would pile up on the
+        // same junction, and past the 1 ms the crossfade allows for its
+        // partner the chunk joined with a hard gap or overlap instead
+        if (this._finePlaced === false) return;
         const est = this._fineDrift();
         if (est === null) return;
         // aimed at the moment the chunk placed next is heard, not at now: the
@@ -3791,6 +3802,7 @@ export default class SegmentAudioFeed {
         this.nextCtx -= c;
         this.anchor.ctxAt -= c;
         this._fineAt = now;
+        this._finePlaced = false;
         this.counters.fine++;
         this.counters.fineSmp += smp;
         this._shiftDriftLog(c);
@@ -4056,6 +4068,19 @@ export default class SegmentAudioFeed {
         this.nextT = last.endT;
         this.nextCtx = last.endCtx;
         this._forceFade = false;
+        // The corrections made since `last` was placed (fine ones and steps)
+        // moved the anchor and the junction together; the junction is now
+        // back at `last`, so the anchor must be too. Left in the anchor they
+        // were lost for good: the drift is read from the anchor, so it never
+        // showed them again (a 90 ppm clock through a decoder outage kept
+        // about 1 ms off for the rest of the run). Every node is placed on
+        // the anchor's map, so `last` gives the anchor it was placed with.
+        const back = (last.endCtx - (last.endT - this.anchor.mediaAt)) - this.anchor.ctxAt;
+        if (Math.abs(back) * this.ctx.sampleRate >= 0.5 && Math.abs(back) < 0.05) {
+            this.anchor.ctxAt += back;
+            this._shiftDriftLog(-back);
+            this.driftSamples = this.driftSamples.map(function (x) { return x + back; });
+        }
         console.log('SegmentAudioFeed: chain cut back to its gap at media ' + last.endT.toFixed(3)
             + ' s, to fill it with chunks decoded again');
     }
