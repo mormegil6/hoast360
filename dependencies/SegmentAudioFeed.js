@@ -65,6 +65,21 @@ const RING_AHEAD_S = 45;     // and ahead (dash.js prefetches ~liveDelay worth)
 const DEADBAND_S = 0.020;    // |drift| below this: do nothing
 const STEP_MAX_S = 0.005;    // max schedule-time correction per chunk boundary
 const HARD_RESYNC_S = 0.100; // |drift| above this: flush and re-anchor
+// FINE TRACKING inside the deadband (see _maybeCorrect): the audio context and
+// the element run on different clocks (an iPhone's context ran 17 ppm fast
+// against the picture, measured 2026-12-12: 18.9 ms in 18 min), and the 5 ms
+// step above only acted past 20 ms and never brought the offset back to zero.
+// Each junction now moves by whole samples instead, inside its crossfade.
+const FINE_WINDOW_S = 30;    // drift samples the offset is estimated from
+const FINE_MIN_SPAN_S = 5;   // fewer seconds than this: the median of the last few
+const FINE_GAIN = 0.5;       // share of the estimated offset taken out per correction
+const FINE_MAX_SMP = 8;      // largest move per correction, in samples (83 ppm at 2 s chunks)
+const FINE_EVERY_S = 1.5;    // at most one fine correction per this much context time
+// below this the estimate is left alone: the line through a browser's
+// readings still wanders about 0.25 ms (the render quantum's 0.8 ms spread
+// over 30 s of readings, and the slope's error over the 12 s lead), and
+// correcting that would move junctions back and forth for nothing
+const FINE_DEADZONE_S = 0.0005;
 const FADE_S = 0.003;        // micro-fade at corrections, holes, run starts
 const RAMP_S = 0.020;        // fade-out of the run's bus at a flush (see _flush)
 const STALL_FADE_S = 0.050;  // slower fade when the element stalls
@@ -398,7 +413,7 @@ export default class SegmentAudioFeed {
         this.strikes = [];
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.lastElTChangedAt = 0;
-        this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, holes: 0, epochBumps: 0,
+        this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, fine: 0, fineSmp: 0, holes: 0, epochBumps: 0,
             xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0, badRecord: 0,
             staleManifests: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
@@ -3678,6 +3693,35 @@ export default class SegmentAudioFeed {
         const drift = this._masterTime(el) - audible; // positive: audio late
         this.driftSamples.push(drift);
         if (this.driftSamples.length > 5) this.driftSamples.shift();
+        // the long log the fine tracking reads; a new anchor (a run start, a
+        // flush, a resync) starts it again, a correction shifts it (below)
+        if (this._driftLogAnchor !== this.anchor) { this._driftLog = []; this._driftLogAnchor = this.anchor; }
+        const now = this.ctx.currentTime;
+        this._driftLog.push({ t: now, d: drift });
+        while (this._driftLog.length && this._driftLog[0].t < now - FINE_WINDOW_S) this._driftLog.shift();
+    }
+
+    // The offset now and how fast it moves (seconds per context second), from
+    // a least-squares line through the drift log: one reading carries the
+    // context clock's render quantum (128 samples, about 0.8 ms of spread)
+    // and the line takes that out, where the median of the last few kept
+    // most of it. null while the log spans too little time.
+    _fineDrift() {
+        const L = this._driftLog;
+        if (!L || L.length < 6 || L[L.length - 1].t - L[0].t < FINE_MIN_SPAN_S) return null;
+        let st = 0, sd = 0;
+        L.forEach(function (p) { st += p.t; sd += p.d; });
+        const mt = st / L.length, md = sd / L.length;
+        let num = 0, den = 0;
+        L.forEach(function (p) { num += (p.t - mt) * (p.d - md); den += (p.t - mt) * (p.t - mt); });
+        const slope = den > 0 ? num / den : 0;
+        return { d: md + slope * (L[L.length - 1].t - mt), slope: slope };
+    }
+
+    // a correction of c seconds (positive: the audio moved earlier) lowers
+    // every logged drift by c, so the log stays on the anchor it describes
+    _shiftDriftLog(c) {
+        if (this._driftLog) this._driftLog.forEach(function (p) { p.d -= c; });
     }
 
     _medianDrift() {
@@ -3690,7 +3734,7 @@ export default class SegmentAudioFeed {
         if (this.anchor === null || this.driftSamples.length < 3) return;
         if (this.nextT === null || this.nextCtx === null) return;
         const d = this._medianDrift();
-        if (Math.abs(d) <= DEADBAND_S) return;
+        if (Math.abs(d) <= DEADBAND_S) { this._fineCorrect(); return; }
         if (Math.abs(d) > HARD_RESYNC_S) { this._hardResync('drift ' + (d * 1000).toFixed(0) + 'ms'); return; }
         // one bounded schedule-time step, applied at the NEXT junction by the
         // scheduler; all N channels of every chunk move together by
@@ -3710,6 +3754,47 @@ export default class SegmentAudioFeed {
         }
         this.counters.steps++;
         this.driftSamples = [];
+        this._shiftDriftLog(step);
+    }
+
+    // FINE TRACKING: bring the offset back to zero and hold it there, a few
+    // samples at a time. The move is made where the next chunk is placed
+    // (nextCtx), so it lands at a junction, and a junction is a crossfade of
+    // identical content that _startNode keeps for a partner up to 1 ms off:
+    // there is no fade, no gap and no skipped content, only the two copies
+    // under the crossfade a few samples apart (8 samples at most, 167 us). As
+    // with the steps, every channel of a chunk moves together and nothing is
+    // resampled. Within the deadband the step above never acted, so an offset
+    // stayed wherever it had drifted to, up to 20 ms, and the 5 ms step took a
+    // 20 ms offset only to 15 ms (GStreamer's audiobasesink, for comparison,
+    // corrects its skew back to zero). A clock 17 ppm off moves 34 us per 2 s
+    // chunk, about 1.6 samples, which this takes out as it accrues.
+    _fineCorrect() {
+        const now = this.ctx.currentTime;
+        if (this._fineAt != null && now - this._fineAt < FINE_EVERY_S && now >= this._fineAt) return;
+        const est = this._fineDrift();
+        if (est === null) return;
+        // aimed at the moment the chunk placed next is heard, not at now: the
+        // chain is scheduled up to HORIZON_S ahead, and by the time a move made
+        // here plays, the clocks have drifted on by slope x that lead. Aimed
+        // at now, the sound heard stayed that much behind the correction (0.2
+        // ms at 17 ppm and a 12 s lead, 0.7 ms at 60 ppm).
+        const lead = Math.max(0, this.nextCtx - now);
+        const target = est.d + est.slope * lead;
+        if (Math.abs(target) < FINE_DEADZONE_S) return;
+        const sr = this.ctx.sampleRate;
+        const smp = Math.max(-FINE_MAX_SMP, Math.min(FINE_MAX_SMP, Math.round(FINE_GAIN * target * sr)));
+        if (smp === 0) return;
+        const c = smp / sr;
+        // positive: audio late, so the next chunk is placed c earlier; the
+        // anchor follows, so the drift measured from here on is the new one
+        this.nextCtx -= c;
+        this.anchor.ctxAt -= c;
+        this._fineAt = now;
+        this.counters.fine++;
+        this.counters.fineSmp += smp;
+        this._shiftDriftLog(c);
+        this.driftSamples = this.driftSamples.map(function (x) { return x - c; });
     }
 
     _hardResync(reason) {
