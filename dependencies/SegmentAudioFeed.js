@@ -91,7 +91,7 @@ const PUMP_MS = 500;         // scheduler tick; also woken by events and at dead
 const WRAP_WATCH_S = 0.010;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // The page's sound delay is held to this either way. The measured gaps
-// between sound and picture at the screen are 0 to 80 ms (lipsync-acoustic-test
+// between sound and picture at the screen are 0 to 80 ms (studies/av-offset
 // RESULTS.md, Part 2); a value past this is a typing slip, not a screen.
 const MAX_AUDIO_DELAY_S = 0.25;
 // Two media times are taken as the same point within this: a chunk's start
