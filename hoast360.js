@@ -462,6 +462,9 @@ if (typeof window !== 'undefined') window.HOAST360_BUILD = HOAST_BUILD;
 export class HOAST360 {
     constructor() {
         this.order = 0;
+        // sound later than the picture by this (seconds; negative: earlier).
+        // See setAudioDelay.
+        this.audioDelayS = 0;
         this.irs = '';
         this.mediaUrl = '';
         this.irUrl = '';
@@ -1961,6 +1964,7 @@ export class HOAST360 {
                 decodeBackend: this._feedBackend === 'wasm' ? new WasmOpusBackend() : null,
                 selfFetchAudio: this._feedBackend === 'wasm',
                 renderReady: !!this._irsReady,
+                audioDelayS: this.audioDelayS,
                 getElement: function () {
                     try { return scope.videoPlayer.tech({ IWillNotUseThisInPlugins: true }).el(); }
                     catch (e) { return document.querySelector('#hoast360-player video, .video-js video'); }
@@ -2039,6 +2043,18 @@ export class HOAST360 {
     _onFeedStatus(status) {
         this._feedStatus = status;
         try { this.videoPlayer.trigger('audiofeedstatus', status); } catch (e) { /* player gone */ }
+    }
+
+    // Delay the sound against the picture, in seconds (negative: earlier), for
+    // a screen whose picture reaches the eye after the sound reaches the ear.
+    // Applies on the segment feed (the WASM and decodeAudioData paths); where
+    // the <video> element plays the sound itself (the legacy path) it does
+    // nothing. Callable before or after initialize; a change while playing
+    // restarts the sound with a short fade.
+    setAudioDelay(s) {
+        this.audioDelayS = SegmentAudioFeed.clampDelay(s);
+        if (this.audioFeed) this.audioFeed.setAudioDelay(this.audioDelayS);
+        return this.audioDelayS;
     }
 
     audioFeedStatus() {

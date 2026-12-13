@@ -90,6 +90,10 @@ const PUMP_MS = 500;         // scheduler tick; also woken by events and at dead
 // choice, not a standard's number.
 const WRAP_WATCH_S = 0.010;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
+// The page's sound delay is held to this either way. The measured gaps
+// between sound and picture at the screen are 0 to 80 ms (lipsync-acoustic-test
+// RESULTS.md, Part 2); a value past this is a typing slip, not a screen.
+const MAX_AUDIO_DELAY_S = 0.25;
 // Two media times are taken as the same point within this: a chunk's start
 // and the junction it is to be placed at (_decodedNear and the queries after
 // it), or a chunk's end and the next one's start where their containers
@@ -360,6 +364,10 @@ export default class SegmentAudioFeed {
         this.epoch = 0;
         this.playEpoch = 0;
         this.presentationShiftS = 0; // video elst delay the engine does not apply (audio placed earlier by this)
+        // How much later than the picture the sound is to be heard (seconds;
+        // negative: earlier), for a screen that shows the picture after the
+        // sound reaches the ear. Set by the page; see setAudioDelay.
+        this.audioDelayS = SegmentAudioFeed.clampDelay(opts.audioDelayS);
         this.elstEdit = null;        // { emptyS, trimS } from the latest video init that had an edit list
         this.engineEdit = null;      // how this engine's MSE applies such an edit list (EmptyEditProbe)
         let scope = this;
@@ -611,6 +619,7 @@ export default class SegmentAudioFeed {
             ringT1: this.ring.length ? Math.round(this.ring[this.ring.length - 1].t + this.ring[this.ring.length - 1].dur) : null,
             outputLatency: Math.round(this.outputLatency * 1000),
             presentationShiftMs: Math.round(this.presentationShiftS * 1000),
+            audioDelayMs: Math.round(this.audioDelayS * 1000),
             elstEdit: this.elstEdit,
             engineEdit: this.engineEditProbe || null,
             // the design's per-epoch sanity constant: content axis (cluster
@@ -691,8 +700,30 @@ export default class SegmentAudioFeed {
 
     _masterTime(el) {
         // what the engine actually displays: currentTime plus the edit-list
-        // delay it did not apply; audio chases the picture, not the DASH clock
-        return el.currentTime + this.presentationShiftS;
+        // delay it did not apply; audio chases the picture, not the DASH clock.
+        // Less the audio delay: the sound is aimed at the picture that far
+        // back, so the anchor, the drift reading and every correction keep
+        // the sound that much behind it, and nothing fights the delay.
+        return el.currentTime + this.presentationShiftS - this.audioDelayS;
+    }
+
+    // The page's sound delay (seconds, positive: the sound later), at most
+    // MAX_AUDIO_DELAY_S either way; anything not a finite number means none.
+    static clampDelay(s) {
+        s = Number(s);
+        if (!isFinite(s)) return 0;
+        return Math.max(-MAX_AUDIO_DELAY_S, Math.min(MAX_AUDIO_DELAY_S, s));
+    }
+
+    // A new delay while sound is playing starts the chain again on the new
+    // mapping (a short fade, as for a change in the edit-list shift), since
+    // the fine tracking moves at most 8 samples per chunk and a step of tens
+    // of milliseconds would otherwise take minutes.
+    setAudioDelay(s) {
+        const d = SegmentAudioFeed.clampDelay(s);
+        if (Math.abs(d - this.audioDelayS) < 0.0005) return;
+        this.audioDelayS = d;
+        if (this.anchor !== null) this._hardResync('audio-delay');
     }
 
     _axisDeltaMs() {
