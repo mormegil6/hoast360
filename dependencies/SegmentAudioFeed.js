@@ -867,8 +867,6 @@ export default class SegmentAudioFeed {
         if (el && !el.paused) this._resume();
     }
 
-    // ---- dash.js tap -------------------------------------------------------
-
     // ---- self-fetched audio (MSE-refused engines) --------------------------
 
     // READS THE MANIFEST, the one way every caller does (the start, the
