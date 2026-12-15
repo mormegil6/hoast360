@@ -124,6 +124,22 @@ const PF_MIN_FRAMES = 9;     // frames in sequence before the presented-frame cl
 const PF_WINDOW_MS = 12000;
 const PF_EDGE_Q = 0.10;
 const PF_RANGE_MIN_MS = 1000;
+// While that window is young, the sound is handed to the context only
+// PF_YOUNG_HORIZON_S ahead instead of HORIZON_S. A run starts on the first
+// frames' reports, which sit wherever Chrome's swing happens to be, up to half
+// a frame off its middle; the window finds the middle within seconds, but a
+// correction is heard only after what is already scheduled has played, and
+// with 12 s scheduled the sound stayed off for 15 s (the player audio test
+// frame-clock-swing; on the Zenfone, pairs in a run's first 12 s averaged
+// +17.9 ms, 0.0 from 18 s on, zfx 2026-12-15). With 2 s scheduled the test's
+// sound settles at 13 s instead of 22; the window itself needs one whole
+// swing, about 9 s, before it knows the middle. On the Zenfone (zfh, 12 runs
+// each way, flat) pairs in a run's first 12 s sat 10.9 ms from the picture on
+// average against 18.2 with 12 s scheduled (one-sided permutation p 0.03).
+// Decoding still runs HORIZON_S ahead; only the scheduling waits. The window
+// counts as young until it spans PF_SETTLED_MS.
+const PF_YOUNG_HORIZON_S = 2;
+const PF_SETTLED_MS = 0.9 * PF_WINDOW_MS;
 const DEADBAND_EXACT_S = 0.003; // step deadband while anchored on the presented frame
 const PF_MAX_AGE_MS = 250;   // a frame report older than this: the clock is not running
 const PF_WAIT_MS = 400;      // how long a run start waits for that clock before taking the element's
@@ -811,6 +827,17 @@ export default class SegmentAudioFeed {
             el.requestVideoFrameCallback(cb);
         };
         el.requestVideoFrameCallback(cb);
+    }
+
+    // how far ahead the chain is scheduled: short while a run on the frame
+    // clock has a young window (PF_YOUNG_HORIZON_S), so that the drift steps
+    // following the settling estimate are heard soon
+    _scheduleHorizon() {
+        const f = this._pf;
+        if (this.anchor && this.anchor.exact && f && f.hist && f.hist.length
+            && f.edt - f.hist[0][0] < PF_SETTLED_MS)
+            return PF_YOUNG_HORIZON_S;
+        return HORIZON_S;
     }
 
     // media time of the picture on screen at page time P, or null while the
@@ -3360,7 +3387,8 @@ export default class SegmentAudioFeed {
         // page down again. The bound is far above any real pass: at a 12 s
         // horizon and 2 s chunks a healthy sweep runs about six times.
         let spins = 0;
-        while (this.nextCtx !== null && this.nextCtx - now < HORIZON_S) {
+        const horizon = this._scheduleHorizon();
+        while (this.nextCtx !== null && this.nextCtx - now < horizon) {
             if (++spins > 200) {
                 this.counters.scheduleSpins = (this.counters.scheduleSpins || 0) + 1;
                 console.warn('SegmentAudioFeed: schedule loop hit its bound at nextT='
