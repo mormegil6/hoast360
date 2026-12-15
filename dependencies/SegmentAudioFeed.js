@@ -131,10 +131,11 @@ const PF_WAIT_MS = 400;      // how long a run start waits for that clock before
 // own now (performance.now()), a few frames from it. Safari reports it, and
 // presentationTime, on another clock whenever the element plays through
 // MediaSource or ManagedMediaSource: hundreds of thousands of seconds before
-// now, constant during playback, close to the system's awake time since boot.
-// Seen on macOS Safari 27.2, on iOS 27.2.1 in Safari and in Chrome (WebKit
-// underneath), and on iOS 18.7 (scratch/rvfc-clock, 2026-12-14); a plain
-// src is correct on all of them. On the iPhone XS the report was -150379614 ms
+// now, constant during playback: WebKit passes the time since its video
+// renderer started where a timestamp belongs (WebKit bug 336220,
+// https://bugs.webkit.org/show_bug.cgi?id=336220). Seen on macOS Safari 27.2,
+// on iOS 27.2.1 in Safari and in Chrome (WebKit underneath), and on iOS 18.7
+// (scratch/rvfc-clock, 2026-12-14); a plain src is correct on all of them. On the iPhone XS the report was -150379614 ms
 // against a now of 9812 ms (studies/av-offset, iosdiag-real-1). Paired with
 // getOutputTimestamp that placed the picture at media time 150000 s and
 // scheduled every buffer in the past: a silent session. A report further than
