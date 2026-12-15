@@ -175,6 +175,17 @@ const PF_SANE_MS = 1000;
 // to set a value for all of them. Safari does not get here: its frame times
 // are not trusted (PF_SANE_MS).
 const DISPLAY_LAG_S = (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) ? 0.027 : 0;
+// What the 360 view adds on top of that on Android, where the frame is drawn
+// into the WebGL canvas at the next animation frame and the canvas is then
+// composited like any page content. On a Zenfone 9 the photodiode put the 360
+// view 7 ms later than the plain video at 120 Hz and 6 ms later at 60 Hz
+// (studies/av-offset, zfc against zfd, 2026-12-15). A OnePlus 5T showed 38 ms
+// (64 against 26 after expectedDisplayTime, op22), so an older phone hears
+// the 360 view's sound about 30 ms early; that is inside EBU R37's 40 ms, and
+// a value between the two would put both phones further off the 5 ms a
+// single stage is allowed. 0 elsewhere, like DISPLAY_LAG_S, for lack of a
+// measurement.
+const CANVAS_LAG_S = (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) ? 0.007 : 0;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // The page's sound delay is held to this either way. The measured gaps
 // between sound and picture at the screen are 0 to 80 ms (studies/av-offset
@@ -454,6 +465,8 @@ export default class SegmentAudioFeed {
         // negative: earlier), for a screen that shows the picture after the
         // sound reaches the ear. Set by the page; see setAudioDelay.
         this.audioDelayS = SegmentAudioFeed.clampDelay(opts.audioDelayS);
+        // true while the picture is the 360 view's canvas rather than the video element
+        this._viewOnCanvas = typeof opts.viewOnCanvas === 'function' ? opts.viewOnCanvas : null;
         this.elstEdit = null;        // { emptyS, trimS } from the latest video init that had an edit list
         this.engineEdit = null;      // how this engine's MSE applies such an edit list (EmptyEditProbe)
         let scope = this;
@@ -846,7 +859,8 @@ export default class SegmentAudioFeed {
         const f = this._pf;
         if (!f || this._pfEl !== el || f.n < PF_MIN_FRAMES) return null;
         if (el.paused || el.seeking || el.playbackRate !== 1 || P - f.at > PF_MAX_AGE_MS) return null;
-        return P / 1000 + f.c - DISPLAY_LAG_S;
+        const canvas = this._viewOnCanvas && this._viewOnCanvas() ? CANVAS_LAG_S : 0;
+        return P / 1000 + f.c - DISPLAY_LAG_S - canvas;
     }
 
     // context time heard at the speakers at page time P, or null

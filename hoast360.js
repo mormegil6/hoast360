@@ -1979,6 +1979,17 @@ export class HOAST360 {
                 selfFetchAudio: this._feedBackend === 'wasm',
                 renderReady: !!this._irsReady,
                 audioDelayS: this.audioDelayS,
+                // the picture is the 360 view's canvas: not the plain video
+                // after a refused WebGL context, not the element in
+                // picture-in-picture, and not a hidden canvas (the rig's flat
+                // view hides it and shows the element)
+                viewOnCanvas: function () {
+                    if (!scope._xrReady || scope._xrFailed || document.pictureInPictureElement) return false;
+                    try {
+                        const r = scope.videoPlayer.xr().renderer;
+                        return !!(r && r.domElement && r.domElement.getClientRects().length);
+                    } catch (e) { return false; }
+                },
                 getElement: function () {
                     try { return scope.videoPlayer.tech({ IWillNotUseThisInPlugins: true }).el(); }
                     catch (e) { return document.querySelector('#hoast360-player video, .video-js video'); }

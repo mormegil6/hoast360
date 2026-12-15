@@ -368,11 +368,11 @@ class Xr extends Plugin {
         this.movieScreens = buildMovieScreens(THREE, this.projection_, this.videoTexture);
         this.movieScreen = this.movieScreens[0];
         this.movieScreens.forEach((mesh) => this.scene.add(mesh));
-        // The half-sphere projections leave the back of the view empty. With
-        // no colour clear (createRenderer_, Android) it would keep old frames,
-        // so a black sphere just outside the picture fills it; the picture is
-        // nearer and wins wherever it exists. Layer 0: the window camera and
-        // both eye cameras see it.
+        // The half-sphere projections leave the back of the view empty, which
+        // would show the renderer's white clear colour; a black sphere just
+        // outside the picture fills it, as players of 180° video do. The
+        // picture is nearer and wins wherever it exists. Layer 0: the window
+        // camera and both eye cameras see it.
         if (isHalfSphere(this.projection_)) {
             this.scene.add(new THREE.Mesh(new THREE.SphereBufferGeometry(260, 32, 16),
                 new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.BackSide })));
@@ -484,47 +484,22 @@ class Xr extends Plugin {
     }
 
     createRenderer_() {
-        // ANDROID ONLY: A LOW-LATENCY CANVAS. Drawing the video through WebGL
-        // put the frame on a OnePlus 5T's screen about 64 ms after Chrome's
-        // expectedDisplayTime for it, against 26 ms for the same clip played
-        // as a plain video, so with the sound tied to that time the 360 picture
-        // came about 40 ms after its sound (studies/av-offset, op22). With
-        // desynchronized: true the canvas is scanned out from a single buffer
-        // and the frame showed 11 to 16 ms after it (op23); in the player the
-        // offset went from -32 to between +11 and +19 ms (op27). Only Android's
-        // Chromium works this way: on Windows the option is a separate swap
-        // chain with no measured gain, Mac and Linux Chromium have no
-        // low-latency path, and Firefox and Safari ignore it for WebGL.
-        // getContextAttributes() reports the request whether or not it is
-        // honoured, so it cannot be detected, only decided by platform.
-        const lowLatency = /Android/.test(navigator.userAgent) && !/Firefox/.test(navigator.userAgent);
-        let canvas, context;
-        if (lowLatency) {
-            canvas = document.createElement('canvas');
-            // three.js's own attributes for these options, plus desynchronized
-            const attrs = { alpha: false, depth: true, stencil: true, antialias: true, premultipliedAlpha: true,
-                preserveDrawingBuffer: false, powerPreference: 'default', desynchronized: true };
-            context = canvas.getContext('webgl2', attrs) || canvas.getContext('webgl', attrs) || undefined;
-            // no context: three.js asks for one itself below, and throws the
-            // same way as without the option when the page is refused
-            if (!context)
-                canvas = undefined;
-        }
+        // A NORMAL, DOUBLE-BUFFERED CANVAS ON EVERY PLATFORM. v1.6.2 drew the
+        // view on Android on Chrome's low-latency canvas (desynchronized: true),
+        // which is scanned out from a single buffer: the frame reached a
+        // OnePlus 5T's screen 11 to 16 ms after Chrome's expectedDisplayTime
+        // instead of about 64 ms (studies/av-offset, op22 and op23). The screen
+        // reads that buffer while the next frame is being drawn into it, so the
+        // picture tears, a horizontal break between two frames, and it showed
+        // on a Galaxy S25 in Brave while the view was dragged (2026-12-15). The
+        // canvas's extra delay is allowed for in the sound instead
+        // (SegmentAudioFeed, the view on the canvas).
         this.renderer = new THREE.WebGLRenderer({
-            canvas: canvas,
-            context: context,
             devicePixelRatio: window.devicePixelRatio,
             alpha: false,
             clearColor: 0xffffff,
             antialias: true
         });
-        // On the single buffer a clear before each frame reaches the screen:
-        // the picture dimmed up to three times in a half-second flash (7 to 15
-        // dips a run, op24 and op25), and none in 13 runs without it. The
-        // sphere, or the backdrop behind a half sphere (init), covers every
-        // pixel of the view, so nothing needs clearing.
-        if (context)
-            this.renderer.autoClearColor = false;
     }
 
     // Puts the page back as it was before a failed init(): the plain player,
