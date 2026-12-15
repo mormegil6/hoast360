@@ -89,6 +89,75 @@ const PUMP_MS = 500;         // scheduler tick; also woken by events and at dead
 // if it has not, the watch is armed again from the clock it then reads. A
 // choice, not a standard's number.
 const WRAP_WATCH_S = 0.010;
+// The presented-frame clock (_watchFrames, _clockPair). Choices, not a
+// standard's numbers: enough frames to start from, a report counted stale
+// after a quarter second, and a run start that waits at most 400 ms for the
+// clock before it takes the element's instead.
+const PF_MIN_FRAMES = 9;     // frames in sequence before the presented-frame clock is trusted
+// The picture timeline is the middle of what the frames reported over the
+// last PF_WINDOW_MS, not their latest value. Chrome lets a video's picture
+// drift from its clock by up to half a frame before it drops or repeats one
+// (VideoRendererAlgorithm, max_acceptable_drift_ = frame / 2, at least 1/60 s),
+// so on a screen whose refresh does not divide the frame rate exactly the
+// picture swings against the clock and jumps back: on a Zenfone 9 (119.4 Hz)
+// a 30 fps clip in the flat view holds every frame for 4 refreshes, 33.49 ms
+// against 33.33, falls about 4 ms a second behind and skips a frame about
+// every 9 s, a sawtooth 33 ms deep. A 9-frame median followed it: where the
+// run started in the swing set its offset (r -0.91 over 10 runs) and the
+// drift steps chased it (studies/av-offset, zfl, 2026-12-15). The middle of
+// the range seen over more than one swing is where the swing is centred; the
+// 10th and 90th percentiles leave out a stall and the larger swing some runs
+// make in their first seconds. The window rolls: the sound starts on the
+// first frames as before (under PF_RANGE_MIN_MS of reports the median stands
+// in, a range of a few frames being no range), and the estimate settles as
+// the window fills, the drift steps following it. Replayed on the logged
+// frames of 17 runs, from 12 s on it sits 0.4 ms (median) from the centre,
+// the 9-frame median 7.9 ms (scratch/pf-log/sim_est3.py). On the Zenfone
+// (zfx, 2026-12-15), from 12 s on, it moved under 3 ms in 5 of 6 runs in 360
+// and 3 of 12 flat runs; in the other flat runs it followed a shift of about
+// a frame that Chrome's reports made for 6 to 9 s, not explained yet. The
+// 9-frame median moved 32 ms in every flat run. The sound at the
+// screen measured the same as with the 9-frame median within the scatter
+// between runs (+5.8 against +7.3 ms, about 5 ms). A report more than
+// PF_MAX_AGE_MS after the last one starts the window again, as a frame from
+// before playback began otherwise stays in it.
+const PF_WINDOW_MS = 12000;
+const PF_EDGE_Q = 0.10;
+const PF_RANGE_MIN_MS = 1000;
+const DEADBAND_EXACT_S = 0.003; // step deadband while anchored on the presented frame
+const PF_MAX_AGE_MS = 250;   // a frame report older than this: the clock is not running
+const PF_WAIT_MS = 400;      // how long a run start waits for that clock before taking the element's
+// expectedDisplayTime is a DOMHighResTimeStamp on the clock of the callback's
+// own now (performance.now()), a few frames from it. Safari reports it, and
+// presentationTime, on another clock whenever the element plays through
+// MediaSource or ManagedMediaSource: hundreds of thousands of seconds before
+// now, constant during playback, close to the system's awake time since boot.
+// Seen on macOS Safari 27.2, on iOS 27.2.1 in Safari and in Chrome (WebKit
+// underneath), and on iOS 18.7 (scratch/rvfc-clock, 2026-12-14); a plain
+// src is correct on all of them. On the iPhone XS the report was -150379614 ms
+// against a now of 9812 ms (studies/av-offset, iosdiag-real-1). Paired with
+// getOutputTimestamp that placed the picture at media time 150000 s and
+// scheduled every buffer in the past: a silent session. A report further than
+// this from its now is not trusted, and the frame clock is then not used on
+// that element.
+const PF_SANE_MS = 1000;
+// What the screen adds after Chrome's expectedDisplayTime. On Android that
+// time is the next vsync plus one vsync period, worked out in advance and
+// never corrected by when the frame really showed (Chromium's
+// video_frame_submitter.cc and video_frame_compositor.cc), so composition and
+// scan-out are not in it. A photodiode on the screen saw the frame 26 ms after
+// it on a OnePlus 5T and 26 to 29 ms after it on a Zenfone 9, plain or
+// through MSE, muted or not; with this taken off, the player measured +3 to
+// +16 ms (sound after picture) on both phones through their headphone jacks,
+// and on the Zenfone the same from 37 to 52 °C (studies/av-offset,
+// 2026-12-13 to 15). A USB-C audio adapter adds about 11 ms that the phone
+// does not report (Zenfone 9, 2026-12-14), which no value here can know of.
+// Measured on Android only, so 0 elsewhere. That is not shown to be right:
+// on a MacBook Pro, Chrome's player leaves the sound about 40 ms before the
+// picture, as Chrome's own video element does (36 ms), and one Mac is too few
+// to set a value for all of them. Safari does not get here: its frame times
+// are not trusted (PF_SANE_MS).
+const DISPLAY_LAG_S = (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) ? 0.027 : 0;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // The page's sound delay is held to this either way. The measured gaps
 // between sound and picture at the screen are 0 to 80 ms (studies/av-offset
@@ -385,7 +454,7 @@ export default class SegmentAudioFeed {
         this._decoding = 0;          // records with a decode running (the decode slots taken)
         this.nodes = [];             // { src, gain, ctxStart, endCtx, key }
         this.runFirstCtx = null;     // context time this run's first node starts at (_audibleEnd)
-        this.anchor = null;          // { ctxAt, mediaAt }: media m plays at ctxAt + (m - mediaAt)
+        this.anchor = null;          // { ctxAt, mediaAt, exact }: media m plays at ctxAt + (m - mediaAt); exact: on the frame clock (_clockPair)
         this.nextT = null;           // media time of the next junction
         this.nextCtx = null;         // context time of the next junction
         this.state = 'idle';         // idle | running | paused | stalled | underrun
@@ -612,6 +681,8 @@ export default class SegmentAudioFeed {
             audioPath: this.status(),
             renderReady: this.renderReady,
             seams: this._seamLog || [], counters: this.counters,
+            // the frame clock: on, waiting for frames, or refused with the report that showed it is on another clock
+            frameClock: this._pfUntrusted ? { untrusted: this._pfUntrusted } : (this._pf && this._pf.n >= PF_MIN_FRAMES ? 'on' : 'waiting'),
             fadedAt: this.fadedAt,
             // axis corroboration: the ring's media span should bracket elT
             elT: el ? Math.round(el.currentTime * 100) / 100 : null,
@@ -696,6 +767,78 @@ export default class SegmentAudioFeed {
             this.presentationShiftS = shift;
             if (this.anchor !== null) this._hardResync('elst-shift');
         }
+    }
+
+    // ---- presented-frame clock ---------------------------------------------
+    // el.currentTime is the engine's media clock, not the frame on the screen,
+    // and ctx.currentTime - outputLatency is not the sample at the speakers;
+    // both differ from what is seen and heard by an amount that changes from
+    // one playback to the next. requestVideoFrameCallback tells which frame
+    // is shown at which moment (mediaTime, expectedDisplayTime) and
+    // getOutputTimestamp which context time is heard at which moment, both on
+    // the performance.now() clock, so the two can be paired at one instant.
+    _watchFrames(el) {
+        if (!el || this._pfEl === el || typeof el.requestVideoFrameCallback !== 'function') return;
+        this._pfEl = el;
+        this._pf = null;
+        this._pfUntrusted = null;
+        const self = this;
+        const cb = function (now, md) {
+            if (self._pfEl !== el) return;
+            if (!(Math.abs(md.expectedDisplayTime - now) < PF_SANE_MS)) {
+                self._pf = null;
+                self._pfUntrusted = { now: Math.round(now), edt: Math.round(md.expectedDisplayTime) };
+                return;
+            }
+            const f = self._pf;
+            // a frame that does not follow the last one (a seek, a wrap, a
+            // gap) starts the count again
+            const cont = f && md.mediaTime > f.mt && md.mediaTime - f.mt < 0.25
+                && md.expectedDisplayTime - f.edt < PF_MAX_AGE_MS;
+            const hist = cont ? f.hist : [];
+            hist.push([md.expectedDisplayTime, md.mediaTime - md.expectedDisplayTime / 1000]);
+            while (hist[0][0] < md.expectedDisplayTime - PF_WINDOW_MS) hist.shift();
+            const srt = hist.map(function (h) { return h[1]; }).sort(function (a, b) { return a - b; });
+            let c;
+            if (md.expectedDisplayTime - hist[0][0] < PF_RANGE_MIN_MS) {
+                c = srt[Math.floor(srt.length / 2)];
+            } else {
+                c = (srt[Math.floor(PF_EDGE_Q * (srt.length - 1))] + srt[Math.ceil((1 - PF_EDGE_Q) * (srt.length - 1))]) / 2;
+            }
+            self._pf = { mt: md.mediaTime, edt: md.expectedDisplayTime, at: now, n: cont ? f.n + 1 : 0,
+                hist: hist, c: c };
+            el.requestVideoFrameCallback(cb);
+        };
+        el.requestVideoFrameCallback(cb);
+    }
+
+    // media time of the picture on screen at page time P, or null while the
+    // frames do not run steadily (paused, seeking, starting, not reported)
+    _presentedAt(el, P) {
+        const f = this._pf;
+        if (!f || this._pfEl !== el || f.n < PF_MIN_FRAMES) return null;
+        if (el.paused || el.seeking || el.playbackRate !== 1 || P - f.at > PF_MAX_AGE_MS) return null;
+        return P / 1000 + f.c - DISPLAY_LAG_S;
+    }
+
+    // context time heard at the speakers at page time P, or null
+    _heardAt(P) {
+        if (typeof this.ctx.getOutputTimestamp !== 'function') return null;
+        const ts = this.ctx.getOutputTimestamp();
+        if (!(ts && ts.contextTime > 0 && ts.performanceTime > 0)) return null;
+        return ts.contextTime + (P - ts.performanceTime) / 1000;
+    }
+
+    // one instant on both clocks: { media, ctx, exact }. exact: from the frame
+    // on screen and the output timestamp; otherwise the element clock and
+    // the context clock less the output latency, as before.
+    _clockPair(el) {
+        const P = performance.now();
+        const pic = this._presentedAt(el, P);
+        const heard = pic === null ? null : this._heardAt(P);
+        if (pic !== null && heard !== null)
+            return { media: pic + this.presentationShiftS - this.audioDelayS, ctx: heard, exact: true };
+        return { media: this._masterTime(el), ctx: this.ctx.currentTime - this.outputLatency, exact: false };
     }
 
     _masterTime(el) {
@@ -3054,6 +3197,7 @@ export default class SegmentAudioFeed {
         if (this.pumpCount % 10 === 1)
             this.outputLatency = this.ctx.outputLatency || this.ctx.baseLatency || 0;
 
+        this._watchFrames(el);
         this._watchClock(el);
         // after an encoder restart, whether the picture is on the new run yet
         this._followPicture(true);
@@ -3132,12 +3276,15 @@ export default class SegmentAudioFeed {
 
         if (this.anchor === null) {
             // run start: bind to the chunk that contains the playhead.
-            // Content m must reach the SPEAKERS when the element shows m, so
-            // the start point sits START_LEAD + outputLatency deeper into the
-            // content than the playhead, and the anchor maps media time m to
-            // ctx time (now - OL) + (m - playhead). With that, measured drift
-            // is zero at the anchor by construction; anchoring at now + lead
-            // instead bakes lead + OL in as permanent apparent drift and the
+            // Content m must reach the SPEAKERS when the SCREEN shows m. The
+            // anchor pairs the two clocks at one instant (_clockPair): the
+            // frame on screen and the context time heard then, or, until the
+            // frame clock runs, the element clock and ctx time now - OL. The
+            // start point sits as far past the anchor's media time as the
+            // node starts past its ctx time (START_LEAD plus the gap between
+            // now and the heard time). With that, measured drift is zero at
+            // the anchor by construction; anchoring at now + lead instead
+            // bakes lead + OL in as permanent apparent drift and the
             // corrector fights it forever.
             const chunk = this._decodedAt(playhead);
             if (!chunk) return; // decode in flight; bounded silence, never a fight
@@ -3179,9 +3326,18 @@ export default class SegmentAudioFeed {
                 }, this);
                 if (ringMax > tScan + 0.05 && !nextFailed) return;
             }
-            const ol = this.outputLatency;
-            const into = Math.max(0, playhead - chunk.rec.t) + START_LEAD_S + ol;
-            this.anchor = { ctxAt: now - ol, mediaAt: playhead };
+            // the anchor pairs the frame on screen with the sample heard at
+            // one instant; a start waits a little for the frame clock to run
+            const el = this.getElement();
+            const pair = this._clockPair(el);
+            if (!pair.exact && typeof el.requestVideoFrameCallback === 'function' && !this._pfUntrusted) {
+                const P = performance.now();
+                if (this._pfWaitFrom == null) this._pfWaitFrom = P;
+                if (P - this._pfWaitFrom < PF_WAIT_MS) { this._deadlineIn(0.02); return; }
+            }
+            this._pfWaitFrom = null;
+            this.anchor = { ctxAt: pair.ctx, mediaAt: pair.media, exact: pair.exact };
+            const into = Math.max(0, (pair.media - chunk.rec.t) + (now + START_LEAD_S - pair.ctx));
             if (into < chunk.rec.dur) {
                 this._startNode(chunk.rec, into, now + START_LEAD_S, true);
                 // The anchor node's endCtx works out to exactly
@@ -3724,8 +3880,19 @@ export default class SegmentAudioFeed {
         if (this.anchor === null) return;
         if (el.paused || el.seeking || el.readyState < 3 || el.playbackRate !== 1) return;
         // media time currently audible at the speakers
-        const audible = this.anchor.mediaAt + (this.ctx.currentTime - this.outputLatency - this.anchor.ctxAt);
-        const drift = this._masterTime(el) - audible; // positive: audio late
+        const pair = this._clockPair(el);
+        // a run started on the element clock moves onto the frame clock once
+        // that runs: the anchor stays, and what it was off by reads as drift,
+        // which the steps take out at the next junctions
+        if (pair.exact && !this.anchor.exact) {
+            this.anchor.exact = true;
+            this.driftSamples = [];
+            this._driftLog = [];
+        }
+        // read on the clocks the anchor is on, or not at all
+        if (pair.exact !== !!this.anchor.exact) return;
+        const audible = this.anchor.mediaAt + (pair.ctx - this.anchor.ctxAt);
+        const drift = pair.media - audible; // positive: audio late
         this.driftSamples.push(drift);
         if (this.driftSamples.length > 5) this.driftSamples.shift();
         // the long log the fine tracking reads; a new anchor (a run start, a
@@ -3769,7 +3936,7 @@ export default class SegmentAudioFeed {
         if (this.anchor === null || this.driftSamples.length < 3) return;
         if (this.nextT === null || this.nextCtx === null) return;
         const d = this._medianDrift();
-        if (Math.abs(d) <= DEADBAND_S) { this._fineCorrect(); return; }
+        if (Math.abs(d) <= (this.anchor.exact ? DEADBAND_EXACT_S : DEADBAND_S)) { this._fineCorrect(); return; }
         if (Math.abs(d) > HARD_RESYNC_S) { this._hardResync('drift ' + (d * 1000).toFixed(0) + 'ms'); return; }
         // one bounded schedule-time step, applied at the NEXT junction by the
         // scheduler; all N channels of every chunk move together by
