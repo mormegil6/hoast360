@@ -1234,7 +1234,7 @@ export class HOAST360 {
         // the same <video> loads a new source (see init() in
         // dependencies/videojs-xr/plugin.js), so a second call would build no
         // audio graph for it. Call reset() first; the page reloads instead.
-        if (this.videoPlayer.usingPlugin('xr') && this.videoPlayer.xr().initialized_) {
+        if (this.videoPlayer.usingPlugin('xr') && (this.videoPlayer.xr().initialized_ || this.videoPlayer.xr().initFailed_)) {
             console.warn('HOAST360: initialize() called again without reset(); ignored');
             return;
         }
@@ -1335,6 +1335,8 @@ export class HOAST360 {
         // flag), where the opus error gates already need the answer.
         // ?legacyaudio forces the old wiring for A/B measurements.
         this._xrReady = false;
+        // true when the 360 view could not be built (the 'initfailed' listener)
+        this._xrFailed = false;
         this._feedN = 0;
         // true from the feed's onDegrade to its onRecover: the element path
         // has the sound or is about to take it (_onFeedDegrade)
@@ -1777,6 +1779,18 @@ export class HOAST360 {
             // playback event handler is only needed if we have separate audio and video players
             if (scope.audioPlayer)
                 scope.playbackEventHandler.initialize(scope.videoPlayer, scope.audioPlayer);
+        });
+        // No 360 view (the WebGL context was refused, see the loadedmetadata
+        // handler in dependencies/videojs-xr/plugin.js): the picture stays the
+        // plain video and the sound is set up all the same, facing front, the
+        // centre of that picture. Before this the whole session was silent.
+        this.videoPlayer.xr().on("initfailed", function () {
+            console.warn('HOAST360: no 360 picture (' + this.initFailed_ + '); playing the plain video with sound');
+            scope._xrFailed = true;
+            scope._xrReady = true;
+            if (scope.audioPlayer)
+                scope.playbackEventHandler.initialize(scope.videoPlayer, scope.audioPlayer);
+            scope._startSetup();
         });
     }
 
@@ -2287,6 +2301,8 @@ export class HOAST360 {
     }
 
     _setupVideo() {
+        // no 360 view: no camera or controls to wire, and the sound stays facing front
+        if (this._xrFailed) { this.videoSetupComplete = true; return; }
         this.videoPlayer.xr().camera.rotation.order = 'YZX'; // in THREE Y is vertical axis! -> set to yaw-pitch-roll
         let vidControls = this.videoPlayer.xr().controls3d;
         vidControls.orbit.minDistance = -700;

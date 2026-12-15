@@ -54,9 +54,10 @@ export default class PlaybackEventHandler {
         let self = this;
         this.videoPlayer.bigPlayButton.off('click');
         this.videoPlayer.controlBar.playToggle.off('click');
+        // none when the 360 view could not be built (videojs-xr 'initfailed')
         var canvControls = this.videoPlayer.xr().canvasPlayerControls;
 
-        canvControls.addEventListener('vrtoggleplay', function () {
+        if (canvControls) canvControls.addEventListener('vrtoggleplay', function () {
             self.togglePlay();
         });
 
@@ -124,7 +125,7 @@ export default class PlaybackEventHandler {
             return;
 
         var canvControls = this.videoPlayer.xr().canvasPlayerControls;
-        canvControls.removeEventListener('vrtoggleplay');
+        if (canvControls) canvControls.removeEventListener('vrtoggleplay');
         this.videoPlayer.controlBar.playToggle.off('click');
         this.videoPlayer.bigPlayButton.off("click");
 

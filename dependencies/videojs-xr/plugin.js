@@ -77,7 +77,28 @@ class Xr extends Plugin {
         this.animate_ = videojs.bind(this, this.animate_);
         this.currentSession = null;
 
-        this.on(player, 'loadedmetadata', this.init);
+        // NO 360 PICTURE MUST NOT MEAN NO SOUND. Chrome sometimes refuses the
+        // page a WebGL context (seen on Android when an earlier player tab is
+        // still open: 13 of 52 sessions with one kept, 2026-12-14), and then
+        // the renderer throws inside init(). 'initialized' never fired, and
+        // HOAST360 waits for it before it builds the audio graph, so the
+        // picture played on as a plain video in silence. A failure is reported
+        // as 'initfailed' instead, HOAST360 sets the sound up facing front, and
+        // the session stays on the plain video: retrying did not help
+        // (6 of 16 still silent with eight tries half a second apart), and a
+        // 360 view built later would turn a picture whose sound no longer
+        // follows it.
+        this.on(player, 'loadedmetadata', () => {
+            if (this.initFailed_)
+                return;
+            try {
+                this.init();
+            } catch (e) {
+                this.undoFailedInit_();
+                this.initFailed_ = String((e && e.message) || e);
+                this.trigger('initfailed');
+            }
+        });
 
         this.player.ready(() => {
             this.player.addClass('vjs-xr');
@@ -506,6 +527,26 @@ class Xr extends Plugin {
             this.renderer.autoClearColor = false;
     }
 
+    // Puts the page back as it was before a failed init(): the plain player,
+    // its big play button and a visible <video>.
+    undoFailedInit_() {
+        const vrButton = this.player.getChild('BigVrPlayButton');
+        if (vrButton) {
+            this.player.removeChild(vrButton);
+            vrButton.dispose();
+        }
+        if (!this.player.getChild('BigPlayButton'))
+            this.player.addChild('BigPlayButton', {}, this.bigPlayButtonIndex_);
+        this.player.bigPlayButton = this.player.getChild('BigPlayButton');
+        const videoEl = this.getVideoEl_();
+        if (videoEl) {
+            videoEl.style.opacity = '';
+            videoEl.style.zIndex = '';
+        }
+        if (this.renderedCanvas && this.renderedCanvas.parentNode)
+            this.renderedCanvas.parentNode.removeChild(this.renderedCanvas);
+    }
+
     completeInitialization() {
         this.initialized_ = true;
         this.trigger('initialized');
@@ -522,6 +563,7 @@ class Xr extends Plugin {
     }
 
     reset() {
+        this.initFailed_ = null;
         if (!this.initialized_) {
             return;
         }
