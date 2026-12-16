@@ -35,6 +35,7 @@ import PlaybackEventHandler from './dependencies/PlaybackEventHandler.js';
 import HOASTloader from './dependencies/HoastLoader.js';
 import HOASTBinDecoder from './dependencies/HoastBinauralDecoder.js';
 import HOASTRotator from './dependencies/HoastRotator.js';
+import AmbisonicNormalisation from './dependencies/AmbisonicNormalisation.js';
 import SegmentAudioFeed from './dependencies/SegmentAudioFeed.js';
 import { isMobileTabletVRDevice } from './dependencies/UserAgentChecker.js';
 import { probeOpusSupport, CHROME_OPUS_HELP_URL } from './dependencies/OpusProbe.js';
@@ -475,6 +476,7 @@ export class HOAST360 {
         this.xrActive = false;
         this.context = null;
         this.rotator = null;
+        this.normalisation = null;   // SN3D to N3D after the rotator (_setupAudio)
         this.multiplier = null;
         this.decoder = null;
         this.masterGain = 0;
@@ -1953,6 +1955,7 @@ export class HOAST360 {
         this._leaveRestoreAt = null;
         if (this._leaveGain) { try { this._leaveGain.disconnect(); } catch (e) { /* already disconnected */ } this._leaveGain = null; }
         if (this.rotator && this.rotator.out) this.rotator.out.disconnect();
+        if (this.normalisation && this.normalisation.out) this.normalisation.out.disconnect();
         if (this.multiplier && this.multiplier.out) this.multiplier.out.disconnect();
         if (this.decoder && this.decoder.out) this.decoder.out.disconnect();
         if (this.masterGain && this.masterGain.disconnect) this.masterGain.disconnect();
@@ -2138,6 +2141,12 @@ export class HOAST360 {
         this.rotator = new HOASTRotator(this.context, this.order);
         console.log(this.rotator);
 
+        // SN3D (the stream, AmbiX) into N3D (the filters, the zoom matrix):
+        // see AmbisonicNormalisation.js. ?legacynorm keeps the old levels.
+        this.normalisation = new AmbisonicNormalisation(this.context, this.order,
+            !new URLSearchParams(location.search).has('legacynorm'));
+        this.rotator.out.connect(this.normalisation.in);
+
         // BUILD THE ZOOM MATRIX AT THE STREAM'S ORDER, NOT ALWAYS THE FOURTH.
         // MatrixMultiplier allocates a GainNode per matrix cell, so order 4 is
         // 625 live nodes plus a 25-way splitter and merger. On a third-order
@@ -2246,11 +2255,11 @@ export class HOAST360 {
         }
 
         if (this.zoomEnabled) {
-            this.rotator.out.connect(this.multiplier.in);
+            this.normalisation.out.connect(this.multiplier.in);
             this.multiplier.out.connect(this.decoder.in);
         }
         else {
-            this.rotator.out.connect(this.decoder.in);
+            this.normalisation.out.connect(this.decoder.in);
         }
         
         this.decoder.out.connect(this.masterGain);
