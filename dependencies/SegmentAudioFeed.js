@@ -436,7 +436,11 @@ export default class SegmentAudioFeed {
     // feed's sound fades out (onDegrade) or in (onRecover) linearly from
     // context time atCtx over fadeS seconds, and the page fades its element
     // path the other way over the same span, so the two sum to one and the
-    // programme is neither doubled nor cut. onStatus: see _status.
+    // programme is neither doubled nor cut. onStatus: see _emitStatus.
+    // Every field of the feed is declared here, with what it holds and the
+    // method that keeps it; no method adds a field of its own. The initial
+    // values are the ones the code reads as "not yet" (undefined where it
+    // tests for undefined, null where it tests == null).
     constructor(opts) {
         this.ctx = opts.context;
         this.getElement = opts.getElement;
@@ -488,7 +492,7 @@ export default class SegmentAudioFeed {
         this.nextT = null;           // media time of the next junction
         this.nextCtx = null;         // context time of the next junction
         this.state = 'idle';         // idle | running | paused | stalled | underrun
-        this.N = 0;
+        this.N = 0;                  // channels of the programme, 0 until the first decode
         this.destroyed = false;
         // The breaker (see PROBE_FIRST_S): 'closed' while the feed works,
         // 'open' once it has handed the sound over and waits for its next
@@ -507,25 +511,35 @@ export default class SegmentAudioFeed {
         this._probeAt = null;         // performance.now() of the next probe
         this._probeToken = null;      // the probe in flight; a late answer of an older one is ignored
         this._closedAt = null;        // when a probe last brought the feed back
-        this._statusKey = null;
+        this._statusKey = null;       // the last status reported, so onStatus hears only changes (_emitStatus)
         this._badInit = null;         // bytes of an audio init the WASM backend could not read
-        this.connectedTo = null;
+        this.connectedTo = null;      // the node feedBus is connected to (connectTo)
 
-        this.driftSamples = [];
-        this.lastSampleElT = -1;
-        this.outputLatency = 0;
+        // the clocks against each other (_sampleDrift) and the watchdogs (_pumpOnce)
+        this.driftSamples = [];       // the last five readings of the sound's drift from the picture (s)
+        this._driftLog = null;        // the drift readings of the last FINE_WINDOW_S, for the fine tracking (_fineCorrect)
+        this._driftLogAnchor = null;  // the anchor _driftLog was read against; a new anchor starts it again
+        this._fineAt = null;          // context time of the last fine correction (_fineCorrect)
+        this._finePlaced = null;      // false from a fine correction until a junction has placed it
+        this._lastResyncs = null;     // the last eight resyncs (_hardResync), for stats
+        this.lastSampleElT = -1;      // the element clock at the last pump, to see it move
+        this.lastElTChangedAt = 0;    // when the element clock last moved (the freeze check, FREEZE_S)
+        this._lastPumpT = undefined;  // the element clock at the last pump, to see it jump back (undefined: none yet)
+        this.outputLatency = 0;       // the context's output latency (s), read at each pump
         this.pumpCount = 0;
-        this.lastFragAt = performance.now();
-        this.sawAudioFrag = false;
-        this.strikes = [];
+        this.lastFragAt = performance.now();  // when audio bytes last arrived (the watchdog, WATCHDOG_S)
+        this.sawAudioFrag = false;    // any audio bytes have arrived at all
+        this.strikes = [];            // times of recent decode failures (STRIKE_LIMIT within STRIKE_WINDOW_S)
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
-        this.lastElTChangedAt = 0;
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, fine: 0, fineSmp: 0, holes: 0, epochBumps: 0,
             xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0, badRecord: 0,
             staleManifests: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         this.fadedAt = [];
+        this._seamLog = null;         // the first 24 junction gaps, in samples (_startNode), for stats
+        this._ctxStates = null;       // the context's last ten state changes, for stats
+        this._ctxWatch = false;       // the context's statechange listener is attached (stats)
 
         // Optional decode backend. Chromium's decodeAudioData handles 16-ch
         // Opus-in-fMP4 natively; Safari's does not, and WasmOpusBackend decodes
@@ -545,6 +559,15 @@ export default class SegmentAudioFeed {
         // cushion is already built when audio does start.
         this.renderReady = opts.renderReady !== false;
         this._sf = null;              // the manifest snapshot in hand (_sfLoad): { aInitUrl, aMedia(n)->url, segs, ... }
+        this._oldSf = null;           // the snapshot before an encoder restart, while the picture still plays that run (_sfEnsureOldRun)
+        this._oldRunFirstT = null;    // the first media time of that old run
+        this._sfLoading = false;      // a manifest read is on its way (_selfFetchSetup)
+        this._sfReadAgain = false;    // another read was asked for meanwhile
+        this._sfReadAt = null;        // performance.now() when the last read began (the refresh, sf.refreshMs)
+        this._sfRetry = null;         // the timer of the next read after a failed one
+        this._sfFails = 0;            // manifest reads failed in a row (backoff)
+        this._sfInitFails = 0;        // audio init downloads failed in a row (backoff)
+        this._preRolledFor = null;    // the run-out whose opening segments were already released for a looping clip
         this._sfLastAstMs = null;     // the availabilityStartTime of the last manifest read, taken or not (_onManifestLoaded)
         // every run the feed has taken a snapshot of (_sfLoad): { astMs, its
         // availabilityStartTime, epoch, the newest epoch taken with it }
@@ -555,13 +578,25 @@ export default class SegmentAudioFeed {
         // onto a restarted encoder's new run (_followPicture)
         this._move = null;
         this._epochFrom = -Infinity;  // no jump before this can have been onto the newest run (_followPicture)
+        this._lastEpochBumpAt = undefined; // performance.now() of the last new epoch; the restart guard (undefined: none yet)
+        this._initBumpAt = null;      // performance.now() of the last new epoch a changed audio init started (_sfLoad)
         this._frontWaitSince = null;  // when this start began waiting for a cold front's predecessor
+        this._forceFade = false;      // the next junction fades its node in (a hole, a step, a flush)
+        // The frame clock: when each frame reached the screen, from the
+        // element's requestVideoFrameCallback (_watchFrames, _clockPair)
+        this._pf = null;              // the frame window: frames seen and the fit over them
+        this._pfEl = null;            // the element the frame callbacks are on
+        this._pfUntrusted = null;     // why the frame times are not used, once found unusable (PF_SANE_MS)
+        this._pfWaitFrom = null;      // when a start began waiting for the frame clock (PF_WAIT_MS)
 
-        this.mp = null;
+        this.mp = null;               // the dash.js player tapped (attach)
         this._onFrag = this._onFrag.bind(this);
         this._onManifestLoaded = this._onManifestLoaded.bind(this);
-        this._listeners = [];
-        this._seekTimer = null;
+        this._listeners = [];         // element and context listeners, to remove at destroy
+        this._boundEl = null;         // the element the listeners are on (_bindElement)
+        this._rebindTimer = null;     // the timer that looks for a new element (_bindElement)
+        this._seekTimer = null;       // the pump after a seek settles
+        this._deadlineS = Infinity;   // the nearest decision put off during this pump (_deadlineIn)
         this._wakeTimer = null;       // one extra pump where a wait ends (_wakeIn)
         this._wakeAt = 0;
         this._nearShortLogged = false; // a pair refused by less than one packet has been logged (_decodeCall)
@@ -4143,7 +4178,6 @@ export default class SegmentAudioFeed {
         this.runFirstCtx = null;
         this.nextT = null;
         this.nextCtx = null;
-        this._pendingTrim = 0;
         this._frontWaitSince = null;   // the next start waits afresh
         // A fade asked for at the junction of the run that is gone (a hole
         // jumped, a drift step) is not this one's: left set, it faded the
