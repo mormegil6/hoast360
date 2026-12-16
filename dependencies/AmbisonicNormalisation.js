@@ -3,8 +3,8 @@
 // The programme arrives as AmbiX, ACN order with SN3D normalisation (RFC 8486
 // 3.1). The binaural filters in irs/ are N3D: expanded against the KU100
 // head (TH Koeln, Lebedev 2702) in real spherical harmonics, every order of
-// every filter set matches the N3D coefficients within 0.3 dB below 2 kHz,
-// and would sit 4.8, 7.0, 8.5 and 9.5 dB higher for SN3D. The zoom matrix
+// every filter set sits within 0.8 dB of the N3D coefficients from 400 Hz to
+// 1.6 kHz, and would sit 4.8, 7.0, 8.5 and 9.5 dB higher for SN3D. The zoom matrix
 // (HoastZoom.js) and the decoder's cardioid fallback (0.5/sqrt(3) on Y) are
 // N3D as well. Without this stage orders 1 to 4 reached the decoder that much
 // too weak. Measured 2026-12-16, method and scripts in
