@@ -80,6 +80,15 @@ export function classifyTrim(startS) {
     return null;
 }
 
+/**
+ * @typedef {object} ProbeResult
+ * @property {string|null} model  where the engine put the clip (a key of the models above), or null
+ * @property {number|null} startS the buffered start it measured
+ * @property {string} reason      how the measurement ended
+ * @property {ProbeResult} [trimOnly] the trimming edit alone (probeEmptyEdit)
+ */
+
+/** @type {Promise<ProbeResult>|null} */
 let cached = null;
 
 // One measurement: appends the clip with the given init segment and classifies
@@ -91,7 +100,11 @@ function probeOnce(initB64, mediaB64, classifyFn) {
             resolve({ model: null, startS: null, reason: 'no-mse' });
             return;
         }
-        let done = false, timer = null, url = null;
+        let done = false;
+        /** @type {number|null} */
+        let timer = null;
+        /** @type {string|null} */
+        let url = null;
         const video = document.createElement('video');
         video.muted = true;
         video.disableRemotePlayback = true;   // ManagedMediaSource refuses to open without it

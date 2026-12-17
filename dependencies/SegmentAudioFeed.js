@@ -419,6 +419,73 @@ const HANDOVER_LEAD_S = 0.25;
 // record's phase changes and for every record after each pump
 // (_checkRecords), a breach logged and counted in counters.badRecord. The
 // listening test fails a run in which either counter is not zero.
+// Types for npm run typecheck (tsconfig.json). Loose where a structure is
+// read in one place only; what they pin down is where a value may be null.
+/**
+ * @typedef {object} SegRecord  one audio segment (see PHASES below)
+ * @property {string} key
+ * @property {number} epoch
+ * @property {number} t
+ * @property {number} dur
+ * @property {RingEntry|null} entry
+ * @property {DecodedBuf|null} buf
+ * @property {string} phase
+ * @property {number} decodes
+ * @property {number} fetches
+ * @property {number|null} n
+ * @property {boolean} asked
+ * @property {boolean} alone
+ * @property {boolean} faulted
+ * @property {boolean} waitEnded
+ * @property {Uint8Array|null} bad
+ * @property {number} tries
+ * @property {boolean} bust
+ * @property {number} refetchId
+ * @property {number|null} refetchTimer
+ */
+/**
+ * @typedef {object} RingEntry  the bytes in hand for a segment (_onFrag)
+ * @property {number} epoch
+ * @property {number} t
+ * @property {number} dur
+ * @property {Uint8Array} bytes
+ * @property {boolean} last
+ * @property {string|null} url
+ * @property {boolean} fromCache
+ * @property {SegRecord} seg  set as the entry is filed (_onFrag)
+ * @property {any} [timing]  segmentTiming's answer, once read (_timingOf)
+ */
+/**
+ * @typedef {object} DecodedBuf  a segment's decoded sound (_storeDecoded)
+ * @property {number} t
+ * @property {number} dur
+ * @property {number} preS
+ * @property {AudioBuffer} buffer
+ * @property {number} lastUse
+ * @property {boolean} cold
+ * @property {number} discardS
+ * @property {string} key
+ */
+/**
+ * @typedef {object} InitRecord  an audio init segment (this.inits)
+ * @property {Uint8Array} bytes
+ * @property {number} epoch
+ * @property {string} rep
+ * @property {string|null} url
+ * @property {number} [timecodeScale]
+ * @property {any} [info]  parseInit's answer, once read (_initInfo)
+ */
+/**
+ * @typedef {object} FeedNode  a scheduled AudioBufferSourceNode (_startNode)
+ * @property {AudioBufferSourceNode} src
+ * @property {GainNode} gain
+ * @property {number} ctxStart
+ * @property {number} endCtx
+ * @property {number} endT
+ */
+/** @typedef {{ ctxAt: number, mediaAt: number, exact: boolean }} Anchor */
+/** @typedef {{ [k: string]: any }} Loose  a structure typed no further */
+
 const PHASES = {
     absent: ['due', 'done'],
     due: ['done', 'refetch', 'failed', 'absent'],
@@ -451,6 +518,7 @@ export default class SegmentAudioFeed {
 
         this.feedBus = this.ctx.createGain();
         this.feedBus.gain.value = 1;   // and it stays at one: a flush fades the run's own bus (see _flush)
+        /** @type {GainNode|null} */
         this.runBus = null;            // this run's GainNode into feedBus, made on its first node
 
         // TWO EPOCHS. An epoch is one encoder run's timeline: a restart starts
@@ -471,8 +539,12 @@ export default class SegmentAudioFeed {
         this.audioDelayS = SegmentAudioFeed.clampDelay(opts.audioDelayS);
         // true while the picture is the 360 view's canvas rather than the video element
         this._viewOnCanvas = typeof opts.viewOnCanvas === 'function' ? opts.viewOnCanvas : null;
+        /** @type {{ emptyS: number, trimS: number }|null} */
         this.elstEdit = null;        // { emptyS, trimS } from the latest video init that had an edit list
+        /** @type {string|null} */
         this.engineEdit = null;      // how this engine's MSE applies such an edit list (EmptyEditProbe)
+        /** @type {import('./EmptyEditProbe.js').ProbeResult|null} */
+        this.engineEditProbe = null; // the probe's whole answer, trimOnly included, once it has come
         let scope = this;
         probeEmptyEdit().then(function (r) {
             scope.engineEditProbe = r;
@@ -482,14 +554,22 @@ export default class SegmentAudioFeed {
             scope.engineEdit = r.model;
             scope._applyShift();
         });
+        /** @type {Map<string, InitRecord>} */
         this.inits = new Map();     // epoch + ':' + representationId -> { bytes, epoch, rep, url, timecodeScale }
+        /** @type {RingEntry[]} */
         this.ring = [];              // { epoch, t, dur, bytes, seg, ... } sorted by t: the entries of segs
+        /** @type {Map<string, SegRecord>} */
         this.segs = new Map();       // key -> the segment's record (see PHASES)
         this._decoding = 0;          // records with a decode running (the decode slots taken)
+        /** @type {FeedNode[]} */
         this.nodes = [];             // { src, gain, ctxStart, endCtx, key }
+        /** @type {number|null} */
         this.runFirstCtx = null;     // context time this run's first node starts at (_audibleEnd)
+        /** @type {Anchor|null} */
         this.anchor = null;          // { ctxAt, mediaAt, exact }: media m plays at ctxAt + (m - mediaAt); exact: on the frame clock (_clockPair)
+        /** @type {number|null} */
         this.nextT = null;           // media time of the next junction
+        /** @type {number|null} */
         this.nextCtx = null;         // context time of the next junction
         this.state = 'idle';         // idle | running | paused | stalled | underrun
         this.N = 0;                  // channels of the programme, 0 until the first decode
@@ -501,29 +581,45 @@ export default class SegmentAudioFeed {
         // nothing then, beyond the probe.
         this.breaker = 'closed';
         this.degraded = false;
+        /** @type {string|null} */
         this.degradeReason = null;
         this._permanent = false;      // handed over for good: no probes (forceDegrade, a manifest it cannot read)
         this._handedOver = false;     // the page's element path has the sound (from onDegrade to onRecover)
+        /** @type {{ from: number, timer: number }|null} */
         this._holding = null;         // { from, timer }: the breaker is open and the sound in hand plays on until from (_degrade)
         this._recovering = false;     // closed again, and the sound goes back to the feed at its next node
         this._probeLevel = 0;         // failed probes since the hand-over: the wait doubles with each
+        /** @type {number|null} */
         this._probeTimer = null;
+        /** @type {number|null} */
         this._probeAt = null;         // performance.now() of the next probe
+        /** @type {object|null} */
         this._probeToken = null;      // the probe in flight; a late answer of an older one is ignored
+        /** @type {number|null} */
         this._closedAt = null;        // when a probe last brought the feed back
+        /** @type {string|null} */
         this._statusKey = null;       // the last status reported, so onStatus hears only changes (_emitStatus)
+        /** @type {Uint8Array|null} */
         this._badInit = null;         // bytes of an audio init the WASM backend could not read
+        /** @type {AudioNode|null} */
         this.connectedTo = null;      // the node feedBus is connected to (connectTo)
 
         // the clocks against each other (_sampleDrift) and the watchdogs (_pumpOnce)
+        /** @type {number[]} */
         this.driftSamples = [];       // the last five readings of the sound's drift from the picture (s)
+        /** @type {{ t: number, d: number }[]|null} */
         this._driftLog = null;        // the drift readings of the last FINE_WINDOW_S, for the fine tracking (_fineCorrect)
+        /** @type {Anchor|null} */
         this._driftLogAnchor = null;  // the anchor _driftLog was read against; a new anchor starts it again
+        /** @type {number|null} */
         this._fineAt = null;          // context time of the last fine correction (_fineCorrect)
+        /** @type {boolean|null} */
         this._finePlaced = null;      // false from a fine correction until a junction has placed it
+        /** @type {Loose[]|null} */
         this._lastResyncs = null;     // the last eight resyncs (_hardResync), for stats
         this.lastSampleElT = -1;      // the element clock at the last pump, to see it move
         this.lastElTChangedAt = 0;    // when the element clock last moved (the freeze check, FREEZE_S)
+        /** @type {number|undefined} */
         this._lastPumpT = undefined;  // the element clock at the last pump, to see it jump back (undefined: none yet)
         this.outputLatency = 0;       // the context's output latency (s), read at each pump, plus graphLatency
         // what the graph after the feed adds before the sound reaches the
@@ -532,6 +628,7 @@ export default class SegmentAudioFeed {
         this.pumpCount = 0;
         this.lastFragAt = performance.now();  // when audio bytes last arrived (the watchdog, WATCHDOG_S)
         this.sawAudioFrag = false;    // any audio bytes have arrived at all
+        /** @type {number[]} */
         this.strikes = [];            // times of recent decode failures (STRIKE_LIMIT within STRIKE_WINDOW_S)
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, fine: 0, fineSmp: 0, holes: 0, epochBumps: 0,
@@ -539,8 +636,11 @@ export default class SegmentAudioFeed {
             staleManifests: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
+        /** @type {number[]} */
         this.fadedAt = [];
+        /** @type {number[]|null} */
         this._seamLog = null;         // the first 24 junction gaps, in samples (_startNode), for stats
+        /** @type {Loose[]|null} */
         this._ctxStates = null;       // the context's last ten state changes, for stats
         this._ctxWatch = false;       // the context's statechange listener is attached (stats)
 
@@ -561,50 +661,74 @@ export default class SegmentAudioFeed {
         // until the render is real. Decoding continues meanwhile, so the
         // cushion is already built when audio does start.
         this.renderReady = opts.renderReady !== false;
+        /** @type {Loose|null} */
         this._sf = null;              // the manifest snapshot in hand (_sfLoad): { aInitUrl, aMedia(n)->url, segs, ... }
+        /** @type {Loose|null} */
         this._oldSf = null;           // the snapshot before an encoder restart, while the picture still plays that run (_sfEnsureOldRun)
+        /** @type {number|null} */
         this._oldRunFirstT = null;    // the first media time of that old run
         this._sfLoading = false;      // a manifest read is on its way (_selfFetchSetup)
         this._sfReadAgain = false;    // another read was asked for meanwhile
+        /** @type {number|null} */
         this._sfReadAt = null;        // performance.now() when the last read began (the refresh, sf.refreshMs)
+        /** @type {number|null} */
         this._sfRetry = null;         // the timer of the next read after a failed one
         this._sfFails = 0;            // manifest reads failed in a row (backoff)
         this._sfInitFails = 0;        // audio init downloads failed in a row (backoff)
+        /** @type {string|null} */
         this._preRolledFor = null;    // the run-out whose opening segments were already released for a looping clip
+        /** @type {number|null} */
         this._sfLastAstMs = null;     // the availabilityStartTime of the last manifest read, taken or not (_onManifestLoaded)
         // every run the feed has taken a snapshot of (_sfLoad): { astMs, its
         // availabilityStartTime, epoch, the newest epoch taken with it }
+        /** @type {{ astMs: number, epoch: number }[]} */
         this._astRuns = [];
         // The picture's last jump (a seek, a rebase of its clock, a jump back
         // with no seek event): { t: where it landed, at: when, advancedAt:
         // when it was first seen playing on from there }; the only way
         // onto a restarted encoder's new run (_followPicture)
+        /** @type {{ t: number, at: number, advancedAt: number|null }|null} */
         this._move = null;
         this._epochFrom = -Infinity;  // no jump before this can have been onto the newest run (_followPicture)
+        /** @type {number|undefined} */
         this._lastEpochBumpAt = undefined; // performance.now() of the last new epoch; the restart guard (undefined: none yet)
+        /** @type {number|null} */
         this._initBumpAt = null;      // performance.now() of the last new epoch a changed audio init started (_sfLoad)
+        /** @type {number|null} */
         this._frontWaitSince = null;  // when this start began waiting for a cold front's predecessor
         this._forceFade = false;      // the next junction fades its node in (a hole, a step, a flush)
         // The frame clock: when each frame reached the screen, from the
         // element's requestVideoFrameCallback (_watchFrames, _clockPair)
+        /** @type {Loose|null} */
         this._pf = null;              // the frame window: frames seen and the fit over them
+        /** @type {HTMLVideoElement|null} */
         this._pfEl = null;            // the element the frame callbacks are on
+        /** @type {{ now: number, edt: number }|null} */
         this._pfUntrusted = null;     // why the frame times are not used, once found unusable (PF_SANE_MS)
+        /** @type {number|null} */
         this._pfWaitFrom = null;      // when a start began waiting for the frame clock (PF_WAIT_MS)
 
+        /** @type {any} */
         this.mp = null;               // the dash.js player tapped (attach)
         this._onFrag = this._onFrag.bind(this);
         this._onManifestLoaded = this._onManifestLoaded.bind(this);
+        /** @type {Loose[]} */
         this._listeners = [];         // element and context listeners, to remove at destroy
+        /** @type {HTMLVideoElement|null} */
         this._boundEl = null;         // the element the listeners are on (_bindElement)
+        /** @type {number|null} */
         this._rebindTimer = null;     // the timer that looks for a new element (_bindElement)
+        /** @type {number|null} */
         this._seekTimer = null;       // the pump after a seek settles
         this._deadlineS = Infinity;   // the nearest decision put off during this pump (_deadlineIn)
+        /** @type {number|null} */
         this._wakeTimer = null;       // one extra pump where a wait ends (_wakeIn)
         this._wakeAt = 0;
         this._nearShortLogged = false; // a pair refused by less than one packet has been logged (_decodeCall)
+        /** @type {number|null} */
         this._wrapArmedAt = null;     // the element clock when the loop wrap's wake was last armed (_wrapDeadline)
         this._pump = this._pump.bind(this);
+        /** @type {number|null} */
         this._pumpTimer = setInterval(this._pump, PUMP_MS);
         this._bindElement();
     }
@@ -1184,6 +1308,7 @@ export default class SegmentAudioFeed {
     // addressing is in place, or with the reason it is not.
     _sfLoad(mediaPlayer) {
         const self = this;
+        /** @type {any} */
         let mpdUrl = null;
         try { mpdUrl = mediaPlayer.getSource(); } catch (e) { /* not ready */ }
         if (!mpdUrl || typeof mpdUrl !== 'string') return null;
@@ -1194,7 +1319,7 @@ export default class SegmentAudioFeed {
         // bounded (MPD_READ_TIMEOUT_MS): an answer after that is not waited
         // for, and the request is cancelled where the platform can
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        let timer = null;
+        let timer = /** @type {number|null} */ (null);
         const timedOut = new Promise(function (_, rej) {
             timer = setTimeout(function () {
                 if (ctrl) { try { ctrl.abort(); } catch (e) { /* nothing to cancel */ } }
@@ -1217,7 +1342,7 @@ export default class SegmentAudioFeed {
             if (!doc.querySelector('MPD')) throw new Error('MPD read: the answer is not a manifest');
             const sets = doc.querySelectorAll('AdaptationSet');
             const audioSets = [];
-            let v = null;
+            let v = /** @type {Element|null} */ (null);
             sets.forEach(function (as) {
                 const rep0 = as.querySelector('Representation');
                 const ct = (as.getAttribute('contentType') || '')
@@ -1281,7 +1406,7 @@ export default class SegmentAudioFeed {
                 const segs = [];   // { n, t, d } in presentation seconds
                 const ss = st.querySelectorAll('SegmentTimeline > S');
                 if (ss.length) {
-                    let n = startNum, tTicks = null;
+                    let n = startNum, tTicks = /** @type {number|null} */ (null);
                     for (let i = 0; i < ss.length; i++) {
                         const S = ss[i];
                         const tAttr = S.getAttribute('t');
@@ -1361,7 +1486,7 @@ export default class SegmentAudioFeed {
                 const move = SegmentAudioFeed._astMove(prevSf, next);
                 const tolMs = SegmentAudioFeed._runTolMs(prevSf, next);
                 const older = move === -1
-                    ? self._astRuns.some(function (a) { return Math.abs(a.astMs - next.astMs) < tolMs; })
+                    ? self._astRuns.some(function (a) { return Math.abs(a.astMs - /** @type {number} */ (next.astMs)) < tolMs; })
                     : move !== 1 && prevSf.publishMs !== null && next.publishMs !== null && next.publishMs < prevSf.publishMs;
                 if (older) {
                     self.counters.staleManifests++;
@@ -1407,7 +1532,7 @@ export default class SegmentAudioFeed {
             // there is nowhere to jump to (tests/player-audio,
             // live-stale-manifest-nopub). A new availabilityStartTime is a
             // new run whatever its list says.
-            const rebased = self._isRebased(prevSf, next);
+            const rebased = !!prevSf && self._isRebased(prevSf, next);
             const astMove = SegmentAudioFeed._astMove(prevSf, next);
             if (rebased && astMove !== 1 && astMove !== -1) {
                 let writtenS = 0;
@@ -1442,7 +1567,7 @@ export default class SegmentAudioFeed {
             self._sf = next;
             if (next.dynamic && next.astMs !== null) {
                 const tolMs = SegmentAudioFeed._runTolMs(prevSf || next, next);
-                const known = self._astRuns.find(function (a) { return Math.abs(a.astMs - next.astMs) < tolMs; });
+                const known = self._astRuns.find(function (a) { return Math.abs(a.astMs - /** @type {number} */ (next.astMs)) < tolMs; });
                 // a restart on an origin that keeps availabilityStartTime
                 // gives the same value a later epoch
                 if (known) known.epoch = Math.max(known.epoch, next.epoch);
@@ -1582,7 +1707,7 @@ export default class SegmentAudioFeed {
         // and the new run never sounds (review of 2026-12-12; a real init
         // event for the new run, which Chromium sent in every run measured,
         // replaces it in _onFrag).
-        let newest = null, own = false;
+        let newest = /** @type {InitRecord|null} */ (null), own = false;
         this.inits.forEach(function (v) {
             if (v.epoch >= pe) own = true;
             else if (!newest || v.epoch > newest.epoch) newest = v;
@@ -1689,7 +1814,8 @@ export default class SegmentAudioFeed {
     }
 
     _sfEnsure(elT) {
-        const sf = this._sf;
+        // called only with a snapshot in hand (_pumpOnce)
+        const sf = /** @type {Loose} */ (this._sf);
         // A timeline with no entries is a live encoder that has not written
         // its first segment yet, not an @duration grid: taken for a grid
         // with no duration, it stopped the sweep and every read of the
@@ -1995,7 +2121,7 @@ export default class SegmentAudioFeed {
 
         if (r.type === 'InitializationSegment') {
             const bytes = new Uint8Array(e.response.slice(0));
-            let prev = null;
+            let prev = /** @type {InitRecord|null} */ (null);
             this.inits.forEach(function (v) { if (v.rep === rep && (!prev || v.epoch > prev.epoch)) prev = v; });
             // A different init on the same representation is an encoder
             // restart: a new epoch, whose sound the picture gets once it is
@@ -2033,7 +2159,7 @@ export default class SegmentAudioFeed {
         if (epoch < this.playEpoch) return;
         this.sawAudioFrag = true;
         this.lastFragAt = performance.now();
-        const entry = {
+        const entry = /** @type {RingEntry} */ ({
             epoch: epoch,
             t: r.startTime,
             dur: (typeof r.duration === 'number' && isFinite(r.duration) && r.duration > 0) ? r.duration : 5,
@@ -2044,7 +2170,7 @@ export default class SegmentAudioFeed {
             // response came out of a shared cache (_refetch)
             url: typeof r.url === 'string' ? r.url : null,
             fromCache: !!r.fromCache,
-        };
+        });
         // The same bytes as a copy of this chunk that has already failed to
         // decode (dash.js loading it again after a seek, or the sweep asking
         // for it again) are not new bytes: they would fail the same way, so
@@ -2112,7 +2238,7 @@ export default class SegmentAudioFeed {
         if (!isFinite(reqMs) || !isFinite(r.duration)) return this.epoch;
         const astMs = reqMs - (r.startTime + r.duration) * 1000;
         const tolMs = SegmentAudioFeed._runTolMs(this._sf, null);
-        let best = null;
+        let best = /** @type {{ d: number, epoch: number }|null} */ (null);
         for (let i = 0; i < this._astRuns.length; i++) {
             const d = Math.abs(this._astRuns[i].astMs - astMs);
             if (d < tolMs && (!best || d < best.d)) best = { d: d, epoch: this._astRuns[i].epoch };
@@ -2559,7 +2685,7 @@ export default class SegmentAudioFeed {
     // covers this stack's pre-skip (312 samples) and the end padding.
     _fewestDecodedSmp(chunks, sr) {
         const info = this._initInfo(this._initFor(chunks[0].epoch));
-        let smp = 0;
+        let smp = /** @type {number|null} */ (0);
         for (let i = 0; i < chunks.length && smp !== null; i++) {
             const tm = info ? this._timingOf(chunks[i]) : null;
             if (!tm) { smp = null; break; }
@@ -2634,7 +2760,7 @@ export default class SegmentAudioFeed {
             // decoder's fault, not the bytes' (it is no EncodingError), so
             // the catch in _decodeChunk decodes the chunk once more and then
             // gives it up. A late answer from the abandoned call is ignored.
-            let timer = null;
+            let timer = /** @type {number|null} */ (null);
             const bounded = Promise.race([
                 this.ctx.decodeAudioData(buf.buffer),
                 new Promise(function (_, rej) {
@@ -2991,8 +3117,9 @@ export default class SegmentAudioFeed {
         return entry.t < listedEnd + 2 * (sf.segDur || entry.dur);
     }
 
+    /** @returns {InitRecord|null} */
     _initFor(epoch) {
-        let found = null;
+        let found = /** @type {InitRecord|null} */ (null);
         this.inits.forEach(function (v) { if (v.epoch === epoch) found = v; });
         if (found) return found;
         // fall back to the newest init: dash.js may not refetch the init after
@@ -3440,7 +3567,8 @@ export default class SegmentAudioFeed {
         // horizon and 2 s chunks a healthy sweep runs about six times.
         let spins = 0;
         const horizon = this._scheduleHorizon();
-        while (this.nextCtx !== null && this.nextCtx - now < horizon) {
+        // (nextT and nextCtx are set and cleared together)
+        while (this.nextCtx !== null && this.nextT !== null && this.nextCtx - now < horizon) {
             if (++spins > 200) {
                 this.counters.scheduleSpins = (this.counters.scheduleSpins || 0) + 1;
                 console.warn('SegmentAudioFeed: schedule loop hit its bound at nextT='
@@ -3566,7 +3694,7 @@ export default class SegmentAudioFeed {
             // silent while it reported 'running' (tests/player-audio,
             // live-manifest-outage-long, after the manifest was back).
             const reach = Math.max(this.nextT, playhead) + HORIZON_S;
-            let later = this._decodedAfter(this.nextT + JOIN_TOL_S, reach);
+            let later = /** @type {{ t: number }|null} */ (this._decodedAfter(this.nextT + JOIN_TOL_S, reach));
             // Never jump over a chunk that is in the ring but not decoded yet:
             // the jump would leave it behind the junction and it would never
             // play. Its wait for a warm predecessor ends here, so it decodes
@@ -3671,14 +3799,15 @@ export default class SegmentAudioFeed {
     // _decodedAfter) match by media time, so they read only the run the
     // picture shows (playEpoch): another run's chunks at the same times are
     // another run's sound.
+    /** @returns {{ key: string, rec: DecodedBuf }|null} */
     _decodedAt(mediaT) {
-        let bestKey = null, bestRec = null;
+        let bestKey = /** @type {string|null} */ (null), bestRec = /** @type {DecodedBuf|null} */ (null);
         const pe = this.playEpoch;
         this.segs.forEach(function (sg, key) {
             const rec = sg.buf;
             if (rec && sg.epoch === pe && mediaT >= rec.t && mediaT < rec.t + rec.dur) { bestKey = key; bestRec = rec; }
         });
-        return bestKey ? { key: bestKey, rec: bestRec } : null;
+        return bestKey ? { key: bestKey, rec: /** @type {DecodedBuf} */ (bestRec) } : null;
     }
 
     // True while a decode of the chunk with this key is running.
@@ -3691,7 +3820,7 @@ export default class SegmentAudioFeed {
     // The caller relies on this still matching when the junction has drifted
     // PAST the chunk, so it can step over it; see the progress guard there.
     _decodedNear(mediaT) {
-        let found = null;
+        let found = /** @type {DecodedBuf|null} */ (null);
         const pe = this.playEpoch;
         this.segs.forEach(function (sg) {
             const rec = sg.buf;
@@ -3750,7 +3879,7 @@ export default class SegmentAudioFeed {
     // The start of the earliest fetch of the run the picture shows in
     // flight that starts in (fromT, toT), or null.
     _fetchPendingAfter(fromT, toT) {
-        let first = null;
+        let first = /** @type {number|null} */ (null);
         for (const p of this.segs.values())
             if (p.epoch === this.playEpoch && this._downloading(p) && p.t > fromT && p.t < toT
                 && (first === null || p.t < first)) first = p.t;
@@ -3765,7 +3894,7 @@ export default class SegmentAudioFeed {
     // (tests/player-audio, damaged-segment). A query only: the caller ends
     // that chunk's predecessor wait (_schedule).
     _undecodedAfter(fromT, toT) {
-        let first = null;
+        let first = /** @type {RingEntry|null} */ (null);
         for (let i = 0; i < this.ring.length; i++) {
             const entry = this.ring[i];
             if (entry.epoch !== this.playEpoch || entry.t <= fromT || entry.t >= toT) continue;
@@ -3777,7 +3906,7 @@ export default class SegmentAudioFeed {
     }
 
     _decodedAfter(fromT, toT) {
-        let found = null;
+        let found = /** @type {DecodedBuf|null} */ (null);
         const pe = this.playEpoch;
         this.segs.forEach(function (sg) {
             const rec = sg.buf;
@@ -3818,7 +3947,7 @@ export default class SegmentAudioFeed {
         // gains summing to 1 is an exact join, whatever the engine rounds the
         // start time to. Only for seamless chains (offsetS 0, no correction
         // fade requested, and a node actually ending at this junction).
-        let xfPrev = null;
+        let xfPrev = /** @type {FeedNode|null} */ (null);
         if (!rampIn && offsetS === 0 && preS > 0 && this.nodes.length
             && whenCtx - preS >= this.ctx.currentTime + 0.005) {
             const cand = this.nodes[this.nodes.length - 1];
@@ -3980,8 +4109,10 @@ export default class SegmentAudioFeed {
         // flush, a resync) starts it again, a correction shifts it (below)
         if (this._driftLogAnchor !== this.anchor) { this._driftLog = []; this._driftLogAnchor = this.anchor; }
         const now = this.ctx.currentTime;
-        this._driftLog.push({ t: now, d: drift });
-        while (this._driftLog.length && this._driftLog[0].t < now - FINE_WINDOW_S) this._driftLog.shift();
+        // never null here: the anchor is set, and the first one seen gives the log its first array (above)
+        const log = /** @type {{ t: number, d: number }[]} */ (this._driftLog);
+        log.push({ t: now, d: drift });
+        while (log.length && log[0].t < now - FINE_WINDOW_S) log.shift();
     }
 
     // The offset now and how fast it moves (seconds per context second), from
@@ -4053,6 +4184,7 @@ export default class SegmentAudioFeed {
     // corrects its skew back to zero). A clock 17 ppm off moves 34 us per 2 s
     // chunk, about 1.6 samples, which this takes out as it accrues.
     _fineCorrect() {
+        if (this.anchor === null || this.nextCtx === null) return;   // _maybeCorrect has checked; here for the types
         const now = this.ctx.currentTime;
         if (this._fineAt != null && now - this._fineAt < FINE_EVERY_S && now >= this._fineAt) return;
         // at most one correction per chunk placed: while the junction waits
@@ -4323,7 +4455,8 @@ export default class SegmentAudioFeed {
         for (let i = 0; i < this.nodes.length; i++)
             (this.nodes[i].ctxStart > end + 0.001 ? drop : keep).push(this.nodes[i]);
         // nothing scheduled after the gap, and the junction at its start
-        if (!keep.length || (!drop.length && this.nextCtx <= end + 0.001)) return;
+        // nextCtx is set while the anchor is (_flush clears both)
+        if (!keep.length || (!drop.length && /** @type {number} */ (this.nextCtx) <= end + 0.001)) return;
         const last = keep[keep.length - 1];
         if (last.endT === undefined) return;
         // and only for a chunk at the gap that can be decoded now: one whose
@@ -4415,7 +4548,7 @@ export default class SegmentAudioFeed {
         const self = this;
         const token = {};
         this._probeToken = token;
-        let timer = null;
+        let timer = /** @type {number|null} */ (null);
         const timeout = new Promise(function (_, rej) {
             timer = setTimeout(function () { rej(new Error('probe timed out after ' + PROBE_TIMEOUT_MS + 'ms')); }, PROBE_TIMEOUT_MS);
         });
@@ -4431,7 +4564,7 @@ export default class SegmentAudioFeed {
     // Chromium route: the ring chunk dash.js has loaded that plays at target,
     // or the first after it, or null.
     _probeEntry(target) {
-        let best = null;
+        let best = /** @type {RingEntry|null} */ (null);
         for (let i = 0; i < this.ring.length; i++) {
             const c = this.ring[i];
             if (c.epoch !== this.playEpoch || c.t + c.dur <= target) continue;
@@ -4465,7 +4598,7 @@ export default class SegmentAudioFeed {
             const have = self._entryFor(self._key(self.epoch, g.t));
             if (have && have.seg.phase !== 'failed' && have.seg.phase !== 'refetch') return have;
             const epoch = self.epoch;
-            const url = self._sf.aMedia(g.n);
+            const url = /** @type {Loose} */ (self._sf).aMedia(g.n);   // g was found in it
             let fromCache = false;
             return fetch(url, { cache: 'no-store' }).then(function (resp) {
                 if (!resp.ok) throw new Error('HTTP ' + resp.status);

@@ -84,6 +84,7 @@
 function decoderFileName() {
     return typeof __OPUS_DECODER_FILE__ !== 'undefined' ? __OPUS_DECODER_FILE__ : 'opus-decoder.min.js';
 }
+/** @type {Promise<any>|null} */
 let _libPromise = null;
 function loadDecoderLib() {
     if (_libPromise) return _libPromise;
@@ -91,8 +92,9 @@ function loadDecoderLib() {
         if (typeof globalThis !== 'undefined' && globalThis['opus-decoder']) return globalThis['opus-decoder'];
         if (typeof document !== 'undefined') {
             // served from the same directory as the app bundle
+            /** @type {string|null} */
             let base = null;
-            const tag = document.querySelector('script[src*="hoast360.bundle"]');
+            const tag = /** @type {HTMLScriptElement|null} */ (document.querySelector('script[src*="hoast360.bundle"]'));
             if (tag && tag.src) base = tag.src;
             const url = new URL(decoderFileName(), base || document.baseURI).href;
             await new Promise(function (res, rej) {
@@ -165,7 +167,9 @@ function child(dv, box, type) {
 // tfdt (baseMediaDecodeTime) plus the durations before it, or null when the
 // segment carries no tfdt and its place in the stream is therefore unknown.
 function* samples(dv, trexDuration) {
+    /** @type {{ sizes: number[], durs: number[], t0: number|null }|null} */
     let pending = null;   // { sizes, durs, t0 } from the moof awaiting its mdat
+    /** @type {number|null} */
     let clock = null;     // decode time just past the last sample read
     let any = false;
     for (const b of boxes(dv, 0)) {
@@ -244,7 +248,11 @@ export function parseSegment(ab, trexDuration) {
 // outputs for them before any trimming. Throws where parseSegment would, and
 // for a packet whose TOC cannot be read.
 export function segmentTiming(u8, trexDuration) {
-    let t0, end = null, smp = 0;
+    /** @type {number|null|undefined} */
+    let t0;
+    /** @type {number|null} */
+    let end = null;
+    let smp = 0;
     for (const x of samples(new DataView(u8.buffer, u8.byteOffset, u8.byteLength), trexDuration)) {
         if (t0 === undefined) t0 = x.t;
         smp += opusPacketSamples(u8.subarray(x.o, x.o + Math.min(x.sz, 2)));
@@ -283,8 +291,18 @@ export function parseDops(ab) {
 // What the init segment says about timing: the track's timescale (mdhd), the
 // movie's (mvhd), the first edit that is not empty (elst), and trex's default
 // sample duration. The init is expected to hold the one Opus track.
+/**
+ * @typedef {object} InitInfo
+ * @property {ReturnType<typeof parseDops>} dops
+ * @property {number} timescale       the track's (mdhd)
+ * @property {number} movieTimescale  the movie's (mvhd), which elst counts in
+ * @property {{ mediaTime: number, segmentDuration: number }|null} edit  the first edit that is not empty
+ * @property {number|null} trexDuration  trex's default sample duration
+ */
+/** @returns {InitInfo} */
 export function parseInit(ab) {
     const dv = new DataView(ab);
+    /** @type {InitInfo} */
     const out = { dops: parseDops(ab), timescale: 48000, movieTimescale: 1000, edit: null, trexDuration: null };
     function ts(b) { return dv.getUint32(b.s + (dv.getUint8(b.s) === 1 ? 20 : 12)); }
     for (const moov of boxes(dv, 0)) {
@@ -509,6 +527,7 @@ export class WasmOpusBackend {
         this._cfgKey = null;
         this._fresh = false;    // the decoder has decoded nothing since it was built or reset
         this._frames = 0;       // packets it has been given since then (the library numbers its errors so)
+        /** @type {{ bytes: any, head: Float32Array[]|null }|null} */
         this._last = null;      // { bytes, head }: the segment the decoder state follows, and its tail
         this._info = null;      // { bytes, info }: parseInit of the last init seen
         this._queue = Promise.resolve();  // the decoder is stateful; serialize
@@ -534,6 +553,7 @@ export class WasmOpusBackend {
     // permanent, unrecoverable without a reload. A timeout converts that into
     // an ordinary rejection.
     _withTimeout(promise, ms, what) {
+        /** @type {number|null} */
         let timer = null;
         return Promise.race([
             promise,
@@ -645,7 +665,7 @@ export class WasmOpusBackend {
             throw e;
         }
         if (r.errors && r.errors.length) {
-            const err = new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0]));
+            const err = /** @type {Error & { refused?: number[] }} */ (new Error('Opus decode failed: ' + (r.errors[0].message || r.errors[0])));
             err.refused = r.errors.map(function (x) { return x.frameNumber - first; });
             throw damaged(err);
         }
@@ -722,7 +742,9 @@ export class WasmOpusBackend {
         try { cur = parseSegment(toAb(curBytes), info.trexDuration); }
         catch (e) { this._damaged.add(curBytes); throw damaged(e); }
         const lastIdx = last ? cur.packets.length - 1 : -1;
-        let head = null, work = 0, body, concealed = 0;
+        /** @type {Float32Array[]|null} */
+        let head = null;
+        let work = 0, body, concealed = 0;
         try {
             if (prevBytes && this._last && this._last.bytes === prevBytes) {
                 // in order: the decoder's state is the end of prevBytes
@@ -799,7 +821,7 @@ export class WasmOpusBackend {
             const channelData = [];
             for (let c = 0; c < info.dops.ch; c++) {
                 const o = new Float32Array(headLen + bodyLen);
-                if (headLen) o.set(head[c], 0);
+                if (headLen) o.set(/** @type {Float32Array[]} */ (head)[c], 0);
                 if (bodyLen) o.set(body[c], headLen);
                 channelData.push(o);
             }

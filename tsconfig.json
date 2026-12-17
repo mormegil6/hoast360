@@ -1,0 +1,26 @@
+{
+    // npm run typecheck: TypeScript reads the JavaScript as it is, with the
+    // types its JSDoc comments give, and builds nothing. It covers the audio
+    // feed and what it imports, with null and undefined told apart from
+    // every other type (strictNullChecks), so a value that may be missing
+    // is checked before it is used. TypeScript 7 turns every strict check on
+    // by default; the others (an untyped parameter among them) wait until
+    // the files carry JSDoc types throughout.
+    "compilerOptions": {
+        "allowJs": true,
+        "checkJs": true,
+        "noEmit": true,
+        "target": "es2022",
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "lib": ["es2023", "dom", "dom.iterable"],
+        "types": [],
+        "strict": false,
+        "strictNullChecks": true,
+        "skipLibCheck": true
+    },
+    "files": [
+        "types/globals.d.ts",
+        "dependencies/SegmentAudioFeed.js"
+    ]
+}

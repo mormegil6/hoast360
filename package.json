@@ -9,7 +9,8 @@
     "build": "webpack --mode development",
     "production-build": "webpack --mode production",
     "analyze-build": "webpack --mode production --env analyze",
-    "start": "http-server"
+    "start": "http-server",
+    "typecheck": "tsc -p ."
   },
   "repository": {
     "type": "git",
@@ -29,6 +30,7 @@
     "http-server": "^14.1.1",
     "patch-package": "^8.0.1",
     "style-loader": "^4.0.0",
+    "typescript": "7.0.2",
     "webpack": "^5.97.0",
     "webpack-bundle-analyzer": "^5.0.0",
     "webpack-cli": "^7.0.0"
