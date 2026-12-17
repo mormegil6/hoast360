@@ -1,4 +1,4 @@
-/* global globalThis, __OPUS_DECODER_FILE__ */
+/* global __OPUS_DECODER_FILE__ */
 // WasmOpusBackend - decode Opus-in-fMP4 DASH segments without the platform.
 //
 // WHY THIS EXISTS. Safari cannot decode multichannel Opus through any native
