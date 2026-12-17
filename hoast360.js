@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf68';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf69';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -892,6 +892,10 @@ export class HOAST360 {
             // it for the next collapse. t=0 excluded: the load algorithm fires
             // a timeupdate while zeroing the clock, which is not progress.
             if (t !== null && t > 0) scope._inPlaceRecoveryTried = false;
+            // Where an on-demand recovery resumes: the collapse zeroes the
+            // clock before the recovery runs, so keep the last real position.
+            if (t !== null && t > 0) scope._lastPlayedT = t;
+            if (el && el.duration > 0) scope._lastDuration = el.duration;
         });
         // THE EMPTIED EVENT IS THE COLLAPSE ITSELF, so react to it instead of
         // waiting out up to two 15-second poll ticks: half a minute of black
@@ -1020,9 +1024,18 @@ export class HOAST360 {
         if (!mp || this._inPlaceRecoveryTried) return false;
         this._inPlaceRecoveryTried = true;
         this._tornDownTicks = 0;
-        console.warn('HOAST360: ' + reason + ' - re-attaching the source in place');
+        // ON DEMAND, RESUME WHERE IT WAS. Without a start time dash.js begins
+        // a static presentation at 0, so a recovery 40 s into a clip played it
+        // again from the top. A live stream is left to dash.js, which starts
+        // it at its live delay as before. Whether the stream is live is read
+        // from the element's duration, since the torn-down dash.js player can
+        // no longer answer it.
+        const live = this._lastDuration === Infinity;
+        const resumeAt = !live && this._lastPlayedT > 0 ? this._lastPlayedT : undefined;
+        console.warn('HOAST360: ' + reason + ' - re-attaching the source in place'
+            + (resumeAt !== undefined ? ' at ' + resumeAt.toFixed(1) + ' s' : ''));
         try {
-            mp.attachSource(mp.getSource());
+            mp.attachSource(mp.getSource(), resumeAt);
         } catch (e) {
             return false;
         }
