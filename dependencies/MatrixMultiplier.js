@@ -19,7 +19,7 @@
 ///////////////////////
 /* Matrix Multiplier */
 ///////////////////////
-import * as numeric from 'numeric';
+import { identity } from './SHRotation.js';
 import GainGlide from './GainGlide.js';
 
 export default class MatrixMultiplier {
@@ -29,7 +29,7 @@ export default class MatrixMultiplier {
         this.order = order;
         this.nCh = (order + 1) * (order + 1);
 
-        this.mtx = numeric.identity(this.nCh);
+        this.mtx = identity(this.nCh);
         this.bypassed = false;
 
         // Input and output nodes
@@ -71,7 +71,7 @@ export default class MatrixMultiplier {
 
     bypass(shouldBeActive) {
         if (shouldBeActive) {
-            this.updateMtx(numeric.identity(this.nCh));
+            this.updateMtx(identity(this.nCh));
             this.bypassed = true;
         }
         else {

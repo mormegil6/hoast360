@@ -5,7 +5,7 @@
   "main": "hoast360.js",
   "scripts": {
     "postinstall": "patch-package",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test test/",
     "build": "webpack --mode development",
     "production-build": "webpack --mode production",
     "analyze-build": "webpack --mode production --env analyze",
@@ -36,9 +36,7 @@
   "dependencies": {
     "dashjs": "^4.7.4",
     "global": "^4.4.0",
-    "numeric": "^1.2.6",
     "opus-decoder": "0.7.12",
-    "spherical-harmonic-transform": "^0.1.1",
     "three": "~0.125.2",
     "video.js": "^7.21.7",
     "videojs-contrib-dash": "^5.1.1",

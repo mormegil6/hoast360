@@ -31,5 +31,12 @@ module.exports = [
             sourceType: 'commonjs',
             globals: globals.node
         }
+    },
+    {
+        // unit tests, run by node --test
+        files: ['test/**/*.mjs'],
+        languageOptions: {
+            globals: globals.node
+        }
     }
 ];

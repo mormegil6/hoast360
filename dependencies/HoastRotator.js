@@ -20,8 +20,7 @@
 /* HOA ROTATOR */
 /////////////////
 
-import * as jshlib from 'spherical-harmonic-transform';
-import * as numeric from 'numeric';
+import { getSHrotMtx, yawPitchRoll2Rzyx, identity } from './SHRotation.js';
 import GainGlide from './GainGlide.js';
 
 export default class HOASTRotator {
@@ -34,7 +33,7 @@ export default class HOASTRotator {
         this.yaw = 0;
         this.pitch = 0;
         this.roll = 0;
-        this.rotMtx = numeric.identity(this.nCh);
+        this.rotMtx = identity(this.nCh);
         this.rotMtxNodes = new Array(this.order);
         // Input and output nodes
         this.in = this.ctx.createChannelSplitter(this.nCh);
@@ -88,7 +87,7 @@ export default class HOASTRotator {
         var pitch = this.pitch * Math.PI / 180;
         var roll = this.roll * Math.PI / 180;
 
-        this.rotMtx = jshlib.getSHrotMtx(jshlib.yawPitchRoll2Rzyx(yaw, pitch, roll), this.order);
+        this.rotMtx = getSHrotMtx(yawPitchRoll2Rzyx(yaw, pitch, roll), this.order);
         // console.log('ypr');
         // console.log(this.rotMtx);
 
@@ -123,7 +122,7 @@ export default class HOASTRotator {
         const rot = legacy
             ? [[m[10], m[8], m[9]], [m[2], m[0], m[1]], [m[6], m[4], m[5]]]
             : [[m[10], m[8], -m[9]], [m[2], m[0], -m[1]], [-m[6], -m[4], m[5]]];
-        this.rotMtx = jshlib.getSHrotMtx(rot, this.order);
+        this.rotMtx = getSHrotMtx(rot, this.order);
 
         // console.log(this.rotMtx);
 
