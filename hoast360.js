@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf67';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf68';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -1869,7 +1869,19 @@ export class HOAST360 {
             if (!mp || !mp.getBitrateInfoListFor) return;
             wired = true;
             let reconcileTimer = null;
+            // The levels outlive the dash.js player they were made for: reset()
+            // resets it and a new source replaces it. And the in-place recovery
+            // (_recoverInPlace) re-attaches the source to the SAME player, which
+            // has no active period until the stream is back; dash.js throws on a
+            // quality call then. A pick that lands in that gap is kept in the
+            // levels and applied once the period is active again (see
+            // onPeriod below); for a replaced player it is dropped.
+            let current = function () {
+                return !player.isDisposed() && player.dash && player.dash.mediaPlayer === mp;
+            };
             let reconcile = function () {
+                reconcileTimer = null;
+                if (!current()) return;
                 let on = [];
                 for (let i = 0; i < qualityLevels.length; i++)
                     if (qualityLevels[i].enabled) on.push(i);
@@ -1885,22 +1897,45 @@ export class HOAST360 {
                     scope._abrCeilingKbps = 0;
                 }
                 mp.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: auto } } } });
-                if (!auto) {
-                    mp.setQualityFor('video', on[on.length - 1], true);
-                } else if (mp.getQualityFor) {
-                    // Back to adaptive. Re-report the current rendition even
-                    // though it has not changed, so the menu rebuilds and stops
-                    // showing Auto and the old rung ticked at the same time.
-                    reportSelection(mp.getQualityFor('video'), true);
-                }
+                try {
+                    if (!auto) {
+                        mp.setQualityFor('video', on[on.length - 1], true);
+                    } else if (mp.getQualityFor) {
+                        // Back to adaptive. Re-report the current rendition even
+                        // though it has not changed, so the menu rebuilds and stops
+                        // showing Auto and the old rung ticked at the same time.
+                        reportSelection(mp.getQualityFor('video'), true);
+                    }
+                } catch (e) { /* no active period yet: onPeriod applies the pick */ }
             };
             let schedule = function () {
                 if (reconcileTimer) clearTimeout(reconcileTimer);
                 reconcileTimer = setTimeout(reconcile, 0);   // coalesce the menu's per-level sets
             };
+            // dash.js loads the next period of a multi-period stream ahead and
+            // sends its quality events and its streamInitialized as well, while
+            // the list describes the period being played; a preloaded period
+            // sends only streamActivated once it plays.
+            let isActivePeriod = function (streamId) {
+                try {
+                    let s = mp.getActiveStream();
+                    return !!s && s.getStreamInfo().id === streamId;
+                } catch (e) {
+                    return false;
+                }
+            };
+            // The rungs, rebuilt only when the period's renditions differ from
+            // the list's (a re-attach of the same stream keeps them, so a pick
+            // survives it).
             let populate = function () {
-                if (qualityLevels.length) return;   // add the rungs once
                 let reps = mp.getBitrateInfoListFor('video') || [];
+                if (!reps.length) return;
+                let same = reps.length === qualityLevels.length && reps.every(function (rep, i) {
+                    return qualityLevels[i].height === rep.height && qualityLevels[i].bitrate === rep.bitrate;
+                });
+                if (same) return;
+                for (let i = qualityLevels.length - 1; i >= 0; i--)
+                    qualityLevels.removeQualityLevel(qualityLevels[i]);
                 reps.forEach(function (rep) {
                     qualityLevels.addQualityLevel({
                         id: 'v' + rep.qualityIndex,
@@ -1940,7 +1975,7 @@ export class HOAST360 {
             // are added in getBitrateInfoListFor order, so list index and
             // dash.js quality index line up.
             mp.on('qualityChangeRendered', function (e) {
-                if (e && e.mediaType === 'video') reportSelection(e.newQuality);
+                if (e && e.mediaType === 'video' && isActivePeriod(e.streamId)) reportSelection(e.newQuality);
             });
             // A pick made while PAUSED renders nothing, so the event above never
             // arrives and the menu keeps its previous tick until playback
@@ -1952,13 +1987,22 @@ export class HOAST360 {
             // that otherwise reports nothing. The rendered event still follows
             // and agrees; this only makes the menu honest sooner.
             mp.on('qualityChangeRequested', function (e) {
-                if (e && e.mediaType === 'video') reportSelection(e.newQuality, true);
+                if (e && e.mediaType === 'video' && e.streamInfo && isActivePeriod(e.streamInfo.id))
+                    reportSelection(e.newQuality, true);
             });
-            mp.on('streamInitialized', function () {
+            let onPeriod = function (e) {
+                if (!e || !e.streamInfo || !isActivePeriod(e.streamInfo.id)) return;
                 populate();
-                // Whatever dash.js already chose, before any switch happens.
-                if (mp.getQualityFor) reportSelection(mp.getQualityFor('video'));
-            });
+                // A pick made while no period was active (the re-attach above)
+                // or kept through it: apply it now. Otherwise report whatever
+                // dash.js already chose, before any switch happens.
+                let on = 0;
+                for (let i = 0; i < qualityLevels.length; i++) if (qualityLevels[i].enabled) on++;
+                if (on > 0 && on < qualityLevels.length) reconcile();
+                else if (mp.getQualityFor) reportSelection(mp.getQualityFor('video'));
+            };
+            mp.on('streamInitialized', onPeriod);
+            mp.on('streamActivated', onPeriod);
             populate();   // in case the stream is already initialized
             if (mp.getQualityFor) reportSelection(mp.getQualityFor('video'));
         };
