@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf66';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf67';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -121,6 +121,24 @@ const PEAK_WINDOW = 32768;
 // deliberately NOT required: headless Chromium omits it and would silently
 // fall back to the legacy path in test harnesses.
 const IS_CHROMIUM = typeof navigator !== 'undefined' && /Chrome\//.test(navigator.userAgent);
+
+// An on/off item the page adds to the settings menu (the cog), above the
+// picture qualities: addSettingsToggle(). A menuitemcheckbox, so screen
+// readers hear its state; it reads the state from the page each time the
+// menu is built and hands every click back to the page.
+const MenuItem = videojs.getComponent('MenuItem');
+class SettingsToggleItem extends MenuItem {
+    constructor(player, options) {
+        super(player, Object.assign({}, options, { selectable: true, multiSelectable: true, selected: !!options.toggle.get() }));
+        this.addClass('vjs-settings-toggle');
+        if (options.last) this.addClass('vjs-settings-toggle-last');
+    }
+    handleClick() {
+        const t = this.options_.toggle;
+        t.set(!t.get());
+        this.selected(!!t.get());
+    }
+}
 
 // The combined-MPD path is driven through this hook, which fires after the
 // MediaPlayer is created and before initialize(). It used to run on
@@ -2143,6 +2161,35 @@ export class HOAST360 {
             else g.gain.setValueAtTime(lin, t);
         } catch (e) { g.gain.value = lin; }
         return v;
+    }
+
+    // Adds an on/off item to the settings menu: { label, get, set }. The cog
+    // belongs to videojs-http-source-selector, which builds the menu from the
+    // picture qualities and builds it again on every quality change, so the
+    // page's items are added, at the top, each time it does. The cog appears once the
+    // manifest is loaded; an item added before then waits for it.
+    addSettingsToggle(toggle) {
+        if (!toggle || typeof toggle.get !== 'function' || typeof toggle.set !== 'function') return;
+        (this._settingsToggles = this._settingsToggles || []).push(toggle);
+        const player = this.videoPlayer, scope = this;
+        if (!player) return;
+        const hook = () => {
+            const btn = player.controlBar && player.controlBar.getChild('SourceMenuButton');
+            if (!btn) return false;
+            if (!btn._hoastToggles) {
+                btn._hoastToggles = true;
+                const base = btn.createItems.bind(btn);
+                btn.createItems = function () {
+                    // first, since the menu scrolls beyond a few qualities
+                    const ts = scope._settingsToggles || [];
+                    return ts.map((t, i) => new SettingsToggleItem(player, { label: t.label, toggle: t, last: i === ts.length - 1 }))
+                        .concat(base());
+                };
+            }
+            btn.update();
+            return true;
+        };
+        if (!hook()) player.one('loadedmetadata', () => setTimeout(hook, 0));
     }
 
     // The highest peak, in dBFS, that the safety limiter lets through
