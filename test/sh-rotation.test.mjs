@@ -1,4 +1,4 @@
-// node --test test/
+// npm test (node --test test/*.test.mjs)
 // SHRotation.js against matrices that spherical-harmonic-transform 0.1.1 (with numeric.js) produced for
 // the same angles, and the properties any rotation of real spherical harmonics must have.
 import { test } from 'node:test';

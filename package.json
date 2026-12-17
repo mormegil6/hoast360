@@ -5,7 +5,7 @@
   "main": "hoast360.js",
   "scripts": {
     "postinstall": "patch-package",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.mjs",
     "build": "webpack --mode development",
     "production-build": "webpack --mode production",
     "analyze-build": "webpack --mode production --env analyze",
