@@ -525,7 +525,10 @@ export default class SegmentAudioFeed {
         this.lastSampleElT = -1;      // the element clock at the last pump, to see it move
         this.lastElTChangedAt = 0;    // when the element clock last moved (the freeze check, FREEZE_S)
         this._lastPumpT = undefined;  // the element clock at the last pump, to see it jump back (undefined: none yet)
-        this.outputLatency = 0;       // the context's output latency (s), read at each pump
+        this.outputLatency = 0;       // the context's output latency (s), read at each pump, plus graphLatency
+        // what the graph after the feed adds before the sound reaches the
+        // output (s): the player's safety limiter looks 6 ms ahead
+        this.graphLatency = isFinite(opts.graphLatencyS) && opts.graphLatencyS > 0 ? opts.graphLatencyS : 0;
         this.pumpCount = 0;
         this.lastFragAt = performance.now();  // when audio bytes last arrived (the watchdog, WATCHDOG_S)
         this.sawAudioFrag = false;    // any audio bytes have arrived at all
@@ -3272,7 +3275,7 @@ export default class SegmentAudioFeed {
         // refresh output latency every ~5 s: a device switch shifts it by
         // 100 ms class with no other observable event
         if (this.pumpCount % 10 === 1)
-            this.outputLatency = this.ctx.outputLatency || this.ctx.baseLatency || 0;
+            this.outputLatency = (this.ctx.outputLatency || this.ctx.baseLatency || 0) + this.graphLatency;
 
         this._watchFrames(el);
         this._watchClock(el);

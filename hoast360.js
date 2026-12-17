@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf62';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf66';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -66,6 +66,44 @@ const LEAVE_FADE_S = 0.03;       // fade-out when the page starts to navigate aw
 const LEAVE_RESTORE_MS = 5000;   // sound back if the page is still here after this
 const LEAVE_RESTORE_SHORT_MS = 1500;   // the same after beforeunload alone
 const STALL_CHECK_INTERVAL_MS = 15000;
+
+// SAFETY LIMITER on the output, after the volume: the last thing before the
+// speakers, so a programme the page has turned up (setLoudnessGain), or a
+// sender far too hot, cannot clip. A DynamicsCompressorNode set up as a
+// limiter, not an AudioWorklet: native nodes are what this graph is built
+// from. Measured offline on 2026-12-17 in Chrome 159, Firefox 159 and
+// Safari 27.2, with a 997 Hz sine (steady, and stepped from -20 to +6 dBFS)
+// and with pink-noise bursts like the projection test clips:
+//  - Chrome and Safari give identical results. With LIMITER below, the gain
+//    is exactly 0 dB on a sine up to -3 dBFS, bursts peaking at -1 dBFS lose
+//    0.14 dB, 12 dB of overload comes out at -0.8 dBFS, and no sample of
+//    the step gets above 0 dBFS, because the node looks 6 ms ahead.
+//  - Firefox's node reduces much more, and reduces bursts that stay below
+//    its threshold: at the same settings, bursts peaking at -1 dBFS lose
+//    2.5 dB and come out peaking at -4.2. At the highest threshold the API
+//    allows, 0 dBFS (LIMITER_GECKO), they lose 0.9 dB, 12 dB of overload
+//    comes out at -0.25 dBFS and no sample of the step exceeds 0 dBFS, the
+//    nearest Firefox comes to the others. Bursts peaking at -3 dBFS lose
+//    0.07 dB there, so the page raises a quiet programme in Firefox only
+//    until its peaks reach -3 dBFS (transparentDb, limiterTransparentDb()).
+//    Played in Firefox, the projection clip raised by 5.1 dB (peaks at
+//    -1.6 dBFS) still dipped by up to 2.9 dB at threshold 0; Chrome's dipped
+//    by 0.18 dB at most.
+//  - All three delay the sound by 6 ms (LIMITER_LOOKAHEAD_S), which the
+//    segment feed adds to the output latency it places the sound by, so the
+//    sound stays where it was against the picture.
+// The node adds its own makeup gain, (1 / gain at full scale)^0.6 in the
+// Web Audio spec's algorithm: 1.14 dB at -2 dBFS and none at 0, measured
+// exactly in all three, and taken off again by trimDb. ?nolimiter leaves the
+// limiter out.
+const LIMITER = { threshold: -2, knee: 0, ratio: 20, attack: 0.003, release: 0.1, trimDb: -1.14, transparentDb: -1 };
+const LIMITER_GECKO = { threshold: 0, knee: 0, ratio: 20, attack: 0.003, release: 0.1, trimDb: 0, transparentDb: -3 };
+const LIMITER_SET = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent) ? LIMITER_GECKO : LIMITER;
+const LIMITER_LOOKAHEAD_S = 0.006;
+// The peak meter on the decoder's output (readOutputPeak): the largest
+// analyser window, 0.68 s at 48 kHz, so a page reading it four times a
+// second sees every sample.
+const PEAK_WINDOW = 32768;
 
 // Released Chromium's MSE ignores the edit list on the live video track, so it
 // paints the picture early by the edit's net delay (1.6 to 2.0 s measured on
@@ -466,6 +504,8 @@ export class HOAST360 {
         // sound later than the picture by this (seconds; negative: earlier).
         // See setAudioDelay.
         this.audioDelayS = 0;
+        // the safety limiter (LIMITER); ?nolimiter leaves it out
+        this._limiterOn = !new URLSearchParams(location.search).has('nolimiter');
         this.irs = '';
         this.mediaUrl = '';
         this.irUrl = '';
@@ -1982,6 +2022,8 @@ export class HOAST360 {
                 selfFetchAudio: this._feedBackend === 'wasm',
                 renderReady: !!this._irsReady,
                 audioDelayS: this.audioDelayS,
+                // the limiter's look-ahead: the sound reaches the ear that much later
+                graphLatencyS: this._limiterOn ? LIMITER_LOOKAHEAD_S : 0,
                 // the picture is the 360 view's canvas: not the plain video
                 // after a refused WebGL context, not the element in
                 // picture-in-picture, and not a hidden canvas (the rig's flat
@@ -2083,6 +2125,48 @@ export class HOAST360 {
         this.audioDelayS = SegmentAudioFeed.clampDelay(s);
         if (this.audioFeed) this.audioFeed.setAudioDelay(this.audioDelayS);
         return this.audioDelayS;
+    }
+
+    // The page's loudness normalisation gain, in dB, reached by a linear ramp
+    // over rampS seconds (0: at once). Before the audio graph exists it is
+    // kept and applied when the graph is built. Returns the gain set.
+    setLoudnessGain(db, rampS) {
+        const v = isFinite(db) ? Math.max(-40, Math.min(24, db)) : 0;
+        this._loudnessDb = v;
+        const g = this.loudnessGain;
+        if (!g || !this.context) return v;
+        const t = this.context.currentTime, lin = Math.pow(10, v / 20);
+        try {
+            g.gain.cancelScheduledValues(t);
+            g.gain.setValueAtTime(g.gain.value, t);
+            if (rampS > 0) g.gain.linearRampToValueAtTime(lin, t + rampS);
+            else g.gain.setValueAtTime(lin, t);
+        } catch (e) { g.gain.value = lin; }
+        return v;
+    }
+
+    // The highest peak, in dBFS, that the safety limiter lets through
+    // essentially untouched in this browser (LIMITER): a page raising a
+    // quiet programme stops there. 0 without the limiter (?nolimiter).
+    limiterTransparentDb() {
+        return this._limiterOn ? LIMITER_SET.transparentDb : 0;
+    }
+
+    // The loudest sample of the decoder's output over the last 0.68 s, in
+    // dBFS, both ears, before the loudness gain and the volume; null before
+    // the audio graph exists, -Infinity in silence. A page that wants every
+    // sample reads it at least every 0.68 s.
+    readOutputPeak() {
+        if (!this._peakTaps) return null;
+        let m = 0;
+        for (const a of this._peakTaps) {
+            a.getFloatTimeDomainData(this._peakBuf);
+            for (let i = 0; i < this._peakBuf.length; i++) {
+                const x = Math.abs(this._peakBuf[i]);
+                if (x > m) m = x;
+            }
+        }
+        return m > 0 ? 20 * Math.log10(m) : -Infinity;
     }
 
     audioFeedStatus() {
@@ -2262,12 +2346,41 @@ export class HOAST360 {
             this.normalisation.out.connect(this.decoder.in);
         }
         
-        this.decoder.out.connect(this.masterGain);
+        // LOUDNESS: the page's normalisation gain (setLoudnessGain) sits
+        // before the volume, and the peak meter (readOutputPeak) reads the
+        // decoder's output ahead of it, so the page measures headroom on the
+        // programme as it arrives, whatever gain it has applied.
+        const ctx = this.context;
+        this.loudnessGain = ctx.createGain();
+        this.loudnessGain.gain.value = Math.pow(10, (this._loudnessDb || 0) / 20);
+        this.decoder.out.connect(this.loudnessGain);
+        this.loudnessGain.connect(this.masterGain);
+        this._peakSplit = ctx.createChannelSplitter(2);
+        this.decoder.out.connect(this._peakSplit);
+        this._peakTaps = [0, 1].map(function (i) {
+            const a = ctx.createAnalyser();
+            a.fftSize = PEAK_WINDOW;
+            scope._peakSplit.connect(a, i);
+            return a;
+        });
+        this._peakBuf = new Float32Array(PEAK_WINDOW);
+
+        let tail = this.masterGain;
+        if (this._limiterOn) {
+            const set = LIMITER_SET;
+            this.limiter = ctx.createDynamicsCompressor();
+            for (const k of ['threshold', 'knee', 'ratio', 'attack', 'release']) this.limiter[k].value = set[k];
+            this._limiterTrim = ctx.createGain();
+            this._limiterTrim.gain.value = Math.pow(10, set.trimDb / 20);
+            this.masterGain.connect(this.limiter);
+            this.limiter.connect(this._limiterTrim);
+            tail = this._limiterTrim;
+        }
         // Its own node, so the fade on leaving the page (see _fadeForLeave)
         // never fights the volume and mute ramps on masterGain.
-        this._leaveGain = this.context.createGain();
-        this.masterGain.connect(this._leaveGain);
-        this._leaveGain.connect(this.context.destination);
+        this._leaveGain = ctx.createGain();
+        tail.connect(this._leaveGain);
+        this._leaveGain.connect(ctx.destination);
 
         this.audioSetupComplete = true;
     }
