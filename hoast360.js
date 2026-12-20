@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf71';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf72';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -179,6 +179,27 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
     // degradeReason "unsupported-channel-count", and silence. The element's
     // audio track IS the ambisonic source there and must not be touched. Only
     // when the feed self-fetches (the WASM path) is the element's track free.
+    // KEEP THE OPUS PROGRAMME OFF THE ELEMENT FROM THE START on the WASM path,
+    // with a capabilities filter, which runs before dash.js makes its first
+    // choice. The repoint below runs only after that choice, and Safari 27.2
+    // fails at the first append if the choice was the 16-channel Opus set:
+    // MEDIA_ERR_SRC_NOT_SUPPORTED 0.1 s after the manifest loaded, before
+    // STREAM_INITIALIZED, and nothing plays (measured 2026-12-19). Safari has
+    // so far dropped that set by itself only because ffmpeg spells the codec
+    // "opus": isTypeSupported is false for it and true for "Opus", the
+    // RFC 6381 spelling (the sample entry, case sensitive) that GPAC writes
+    // and FFmpeg will write once pull request 27032 is merged. iOS already
+    // answers true for "opus". The filter matches either spelling.
+    // Read at manifest time, not here: _feedBackend is the owning instance's
+    // decision, and on the native backend and in Firefox the element's audio
+    // IS the programme and must stay.
+    if (mediaPlayer.registerCustomCapabilitiesFilter) {
+        mediaPlayer.registerCustomCapabilitiesFilter(function (rep) {
+            const h = player.__hoast360;
+            if (!h || !h._useSegmentFeed || h._feedBackend !== 'wasm') return true;
+            return !/^\s*opus\b/i.test((rep && rep.codecs) || '');
+        });
+    }
     if (mediaPlayer.on) {
         mediaPlayer.on('streamInitialized', function () {
             try {
@@ -1321,10 +1342,10 @@ export class HOAST360 {
         const qpEarly = new URLSearchParams(window.location.search);
         // Safari (macOS and iOS alike) cannot decode multichannel Opus through
         // ANY native route - decodeAudioData, WebCodecs, MSE - measured in
-        // docs/IOS-SAFARI.md. Its MSE/ManagedMediaSource also refuses the
-        // audio/mp4 opus type outright, so dash.js will drop the audio
-        // AdaptationSet there on its own and drive video only. The feed then
-        // carries the audio, decoding through libopus-in-WASM instead of
+        // docs/IOS-SAFARI.md. On macOS its MSE also refuses the audio/mp4
+        // "opus" type (not "Opus"), and on the WASM path a capabilities filter
+        // (the beforeinitialize hook) keeps every Opus set off the element
+        // whatever the spelling. The feed then carries the audio, decoding through libopus-in-WASM instead of
         // decodeAudioData. Probed by capability, not user agent, so any other
         // browser with the same gap gets the same treatment; ?wasmaudio forces
         // the WASM backend anywhere for A/B measurement.
