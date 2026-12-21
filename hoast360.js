@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf73';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf74';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -1003,8 +1003,9 @@ export class HOAST360 {
             if (document.hidden) return;
             // An element that has played to its end is not stalled: a live
             // show that has ended stands still until the page joins the next
-            // one (switchSource), or for good when there is none.
-            if (el && el.ended) { scope._lastProgressAt = Date.now(); return; }
+            // one (switchSource), or for good when there is none. Nor is one
+            // whose show waits for its sender to reconnect (holdStall).
+            if (el && (el.ended || scope._stallHeld)) { scope._lastProgressAt = Date.now(); return; }
             if (Date.now() - scope._lastProgressAt > STALL_RELOAD_MS) {
                 console.warn('HOAST360: no playback progress for ' + STALL_RELOAD_MS
                     + 'ms while playing and visible - reloading to recover');
@@ -1108,6 +1109,16 @@ export class HOAST360 {
             if (pr && pr.catch) pr.catch(function () { /* gesture-gated; the viewer's next tap resumes */ });
         };
         mp.on(ev, go);
+    }
+
+    // A LIVE SHOW WAITING FOR ITS SENDER. The page holds the stall watchdog
+    // while the server reports that the sender's connection was lost and the
+    // show waits for it to come back (up to minutes): the element stands at
+    // the live edge then, and a reload would cost the viewer a tap and gain
+    // nothing. Released when the sender is back or the show has ended.
+    holdStall(on) {
+        this._stallHeld = !!on;
+        this._lastProgressAt = Date.now();
     }
 
     // THE NEXT SHOW, JOINED IN PLACE. A live show that has ended (its
