@@ -60,6 +60,10 @@ import { probeEmptyEdit, MODELS as EDIT_MODELS, TRIM_MODELS } from './EmptyEditP
 import { COLD_DISCARD_SMP, parseInit, segmentTiming } from './WasmOpusBackend.js';
 
 const HORIZON_S = 12;        // decode + schedule this far ahead of the playhead
+// The segment numbers each Period of a show adds to its own (_sfLoad), so
+// that the numbers of a manifest of several Periods never collide: a
+// Period's own numbers are far below this (2 s segments, 63 years).
+const PERIOD_N_SPAN = 1e9;
 const RING_BACK_S = 30;      // encoded ring span behind the playhead
 const RING_AHEAD_S = 45;     // and ahead (dash.js prefetches ~liveDelay worth)
 const DEADBAND_S = 0.020;    // |drift| below this: do nothing
@@ -425,6 +429,7 @@ const HANDOVER_LEAD_S = 0.25;
  * @typedef {object} SegRecord  one audio segment (see PHASES below)
  * @property {string} key
  * @property {number} epoch
+ * @property {string} [pk]  the Period it belongs to (_periodOf), once known
  * @property {number} t
  * @property {number} dur
  * @property {RingEntry|null} entry
@@ -446,6 +451,8 @@ const HANDOVER_LEAD_S = 0.25;
 /**
  * @typedef {object} RingEntry  the bytes in hand for a segment (_onFrag)
  * @property {number} epoch
+ * @property {string} pk  the Period it belongs to, '' where none is known (_periodOf)
+ * @property {number|null} pStart  that Period's start, in presentation seconds
  * @property {number} t
  * @property {number} dur
  * @property {Uint8Array} bytes
@@ -471,6 +478,7 @@ const HANDOVER_LEAD_S = 0.25;
  * @property {Uint8Array} bytes
  * @property {number} epoch
  * @property {string} rep
+ * @property {string} pk  the Period whose chunks it decodes (_periodOf)
  * @property {string|null} url
  * @property {number} [timecodeScale]
  * @property {any} [info]  parseInit's answer, once read (_initInfo)
@@ -675,6 +683,16 @@ export default class SegmentAudioFeed {
         this._sfRetry = null;         // the timer of the next read after a failed one
         this._sfFails = 0;            // manifest reads failed in a row (backoff)
         this._sfInitFails = 0;        // audio init downloads failed in a row (backoff)
+        // the order of the Periods of the show in hand, by key, as the feed
+        // first saw them (_sfLoad), and the availabilityStartTime it is for
+        /** @type {Map<string, number>} */
+        this._periodOrd = new Map();
+        /** @type {number|null} */
+        this._periodOrdAst = null;
+        // the Periods whose init a download is on its way for, by run and
+        // Period (_sfPeriodInit)
+        /** @type {Set<string>} */
+        this._sfInitsWanted = new Set();
         /** @type {string|null} */
         this._preRolledFor = null;    // the run-out whose opening segments were already released for a looping clip
         /** @type {number|null} */
@@ -1076,7 +1094,7 @@ export default class SegmentAudioFeed {
     _axisDeltaMs() {
         if (!this.ring.length) return null;
         const entry = this.ring[this.ring.length - 1];
-        const init = this._initFor(entry.epoch);
+        const init = this._initFor(entry.epoch, entry.pk);
         if (!init) return null;
         const c = this._clusterTimestampS(entry.bytes, init.timecodeScale);
         if (c == null) return null;
@@ -1258,7 +1276,7 @@ export default class SegmentAudioFeed {
             // a minute at PT2S, each one more chance to fetch the new run's
             // init just after a read that still listed the old run.
             const sf = self._sf;
-            const have = sf && self.inits.get(self.epoch + ':0');
+            const have = sf && self.inits.get(self._initKey(self.epoch, '0', sf.aInitPk));
             if (sf && (!have || have.url !== sf.aInitUrl)) self._sfFetchInit();
             // the segments the manifest has just listed are asked for now,
             // not at the next timer pump up to PUMP_MS later: after an
@@ -1340,25 +1358,59 @@ export default class SegmentAudioFeed {
             // AdaptationSet stopped the sound for the rest of the session
             // while the picture came back (iPhone, 2026-12-11).
             if (!doc.querySelector('MPD')) throw new Error('MPD read: the answer is not a manifest');
-            const sets = doc.querySelectorAll('AdaptationSet');
-            const audioSets = [];
-            let v = /** @type {Element|null} */ (null);
-            sets.forEach(function (as) {
-                const rep0 = as.querySelector('Representation');
-                const ct = (as.getAttribute('contentType') || '')
-                    || ((as.getAttribute('mimeType') || (rep0 || as).getAttribute('mimeType') || '').split('/')[0]);
-                if (ct === 'audio') audioSets.push(as);
-                if (ct === 'video' && !v) v = as;
-            });
-            // MORE THAN ONE AUDIO SET since the WebKit keep-alive track (silent
-            // stereo AAC, there only to stop a backgrounded element being
-            // suspended). Taking the first audio set worked purely because the
-            // keep-alive happens to be appended last - nothing here controls
-            // muxer order. Select by CODEC instead: this feed decodes through
-            // libopus, so "is it Opus" is exactly the question that decides
-            // whether the bytes are playable at all. Channel count only breaks
-            // ties between Opus sets, so it stays correct at 4 (1OA), 16 (3OA)
-            // and 25 (4OA) rather than hardcoding one order.
+            // A SHOW OF SEVERAL PERIODS: earshot's GPAC packager writes one
+            // Period per encoder run into one manifest (ISO/IEC 23009-1
+            // 5.3.2), each with its own sets, init and numbering, on one
+            // presentation timeline. Each Period's sets are chosen by the
+            // rules below, and their segments listed together in
+            // presentation order (the Period's start plus the segment's time
+            // in it), numbered apart (PERIOD_N_SPAN apiece, in the order the
+            // feed first saw the Periods, _periodOrd) and each with its
+            // Period, whose own init decodes it (_initFor). Media of a Period
+            // that runs past the next Period's start is not presented there
+            // (5.3.2.1) and is not listed. A manifest of one Period, as
+            // ffmpeg writes, reads as before: its numbers are its own.
+            const mpdEl = doc.querySelector('MPD');
+            const astNow = SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('availabilityStartTime'));
+            // A new show (another availabilityStartTime) may name its Periods
+            // as an earlier one did (the packager counts its runs from one
+            // again after a restart), so the order starts again with it. A
+            // manifest without one (a show that has ended, type="static")
+            // keeps the order it has.
+            if (astNow !== null && (self._periodOrdAst === null || Math.abs(astNow - self._periodOrdAst) >= 1000)) {
+                self._periodOrd = new Map();
+                self._periodOrdAst = astNow;
+            }
+            const pickSets = function (scope) {
+                const sets = scope.querySelectorAll('AdaptationSet');
+                const audioSets = [];
+                let v = /** @type {Element|null} */ (null);
+                sets.forEach(function (as) {
+                    const rep0 = as.querySelector('Representation');
+                    const ct = (as.getAttribute('contentType') || '')
+                        || ((as.getAttribute('mimeType') || (rep0 || as).getAttribute('mimeType') || '').split('/')[0]);
+                    if (ct === 'audio') audioSets.push(as);
+                    if (ct === 'video' && !v) v = as;
+                });
+                // MORE THAN ONE AUDIO SET since the WebKit keep-alive track (silent
+                // stereo AAC, there only to stop a backgrounded element being
+                // suspended). Taking the first audio set worked purely because the
+                // keep-alive happens to be appended last - nothing here controls
+                // muxer order. Select by CODEC instead: this feed decodes through
+                // libopus, so "is it Opus" is exactly the question that decides
+                // whether the bytes are playable at all. Channel count only breaks
+                // ties between Opus sets, so it stays correct at 4 (1OA), 16 (3OA)
+                // and 25 (4OA) rather than hardcoding one order.
+                let a = null;
+                audioSets.forEach(function (as) {
+                    if (codecOf(as).indexOf('opus') < 0) return;
+                    if (!a || chOf(as) > chOf(a)) a = as;
+                });
+                if (!a) audioSets.forEach(function (as) {   // no Opus set: widest audio set
+                    if (!a || chOf(as) > chOf(a)) a = as;
+                });
+                return { a: a, v: v, n: audioSets.length };
+            };
             const codecOf = function (as) {
                 const rep = as.querySelector('Representation');
                 return (((rep && rep.getAttribute('codecs')) || as.getAttribute('codecs') || '')).toLowerCase();
@@ -1368,19 +1420,9 @@ export default class SegmentAudioFeed {
                 const n = acc ? parseInt(acc.getAttribute('value') || '', 10) : NaN;
                 return isFinite(n) ? n : -1;
             };
-            let a = null;
-            audioSets.forEach(function (as) {
-                if (codecOf(as).indexOf('opus') < 0) return;
-                if (!a || chOf(as) > chOf(a)) a = as;
-            });
-            if (!a) audioSets.forEach(function (as) {   // no Opus set: widest audio set
-                if (!a || chOf(as) > chOf(a)) a = as;
-            });
-            if (!a || !v) throw new Error('MPD lacks an audio+video AdaptationSet pair');
-            if (audioSets.length > 1)
-                console.log('SegmentAudioFeed: ' + audioSets.length + ' audio sets, chose codecs="'
-                    + codecOf(a) + '" ' + chOf(a) + 'ch');
-            const tpl = function (as) {
+            // as: the set; base: what its Period adds to each segment number;
+            // pStart: its Period's start, in presentation seconds
+            const tpl = function (as, base, pStart) {
                 const st = as.querySelector('SegmentTemplate');
                 if (!st) throw new Error('no SegmentTemplate (self-fetch supports the template shape this stack ships)');
                 const rep = as.querySelector('Representation');
@@ -1415,7 +1457,7 @@ export default class SegmentAudioFeed {
                         const reps = parseInt(S.getAttribute('r') || '0', 10) + 1;
                         for (let k = 0; k < reps; k++) {
                             if (tTicks === null) tTicks = 0;
-                            segs.push({ n: n++, t: tTicks / ts - pto, d: d / ts });
+                            segs.push({ n: base + n++, t: pStart + tTicks / ts - pto, d: d / ts });
                             tTicks += d;
                         }
                     }
@@ -1423,18 +1465,47 @@ export default class SegmentAudioFeed {
                 const fixed = st.getAttribute('duration')
                     ? parseFloat(st.getAttribute('duration')) / ts : null;
                 return { init: ex(st.getAttribute('initialization') || '', 0),
-                         media: function (n) { return ex(st.getAttribute('media') || '', n); },
-                         start: startNum, segs: segs, fixed: fixed,
+                         media: function (n) { return ex(st.getAttribute('media') || '', n - base); },
+                         start: base + startNum, segs: segs, fixed: fixed,
                          // @duration manifests have no timeline to walk; the
                          // grid IS the truth there, so it stays the fallback
                          segDur: fixed || (segs.length ? segs[0].d : null),
                          // addressed by a SegmentTimeline, even one with no
                          // entries yet (an encoder that has just started)
                          timeline: !fixed && !!st.querySelector('SegmentTimeline'),
-                         p0: segs.length ? segs[0].t : 0, pto: pto,
+                         p0: segs.length ? segs[0].t : pStart, pto: pto,
                          mediaTpl: st.getAttribute('media') || '', rid: rid };
             };
-            const A = tpl(a), V = tpl(v);
+            // each Period's start: its own, or where the one before ends
+            // (5.3.2.1), or the presentation's start for the first
+            const periodEls = Array.prototype.slice.call(doc.querySelectorAll('Period'));
+            const parts = [];   // { pk, ord, start, A, V }
+            let prevEnd = /** @type {number|null} */ (null), audioSetsSeen = 0;
+            (periodEls.length ? periodEls : [doc]).forEach(function (P, i) {
+                const own = P === doc ? null : SegmentAudioFeed._isoDurationS(P.getAttribute('start'));
+                const dur = P === doc ? null : SegmentAudioFeed._isoDurationS(P.getAttribute('duration'));
+                const start = own !== null ? own : (prevEnd !== null ? prevEnd : 0);
+                prevEnd = dur !== null ? start + dur : null;
+                const sets = pickSets(P);
+                if (!sets.a || !sets.v) return;
+                audioSetsSeen = sets.n;
+                const pk = (P !== doc && P.getAttribute('id')) || ('#' + i);
+                let ord = self._periodOrd.get(pk);
+                if (ord === undefined) {
+                    let o1 = 0;
+                    self._periodOrd.forEach(function (o) { if (o >= o1) o1 = o + 1; });
+                    self._periodOrd.set(pk, o1);
+                    ord = o1;
+                }
+                parts.push({ pk: pk, ord: ord, start: start, sets: sets,
+                             A: tpl(sets.a, ord * PERIOD_N_SPAN, start), V: tpl(sets.v, ord * PERIOD_N_SPAN, start) });
+            });
+            if (!parts.length) throw new Error('MPD lacks an audio+video AdaptationSet pair');
+            const newestPart = parts[parts.length - 1];
+            if (audioSetsSeen > 1)
+                console.log('SegmentAudioFeed: ' + audioSetsSeen + ' audio sets, chose codecs="'
+                    + codecOf(newestPart.sets.a) + '" ' + chOf(newestPart.sets.a) + 'ch');
+            const A = parts[0].A, V = newestPart.V;
             self._sfFails = 0;
             const prevSf = self._sf;
             // THE PRESENTATION'S LAST SEGMENT, whose last Opus sample may end
@@ -1446,9 +1517,7 @@ export default class SegmentAudioFeed {
             // at the end of the stream, and an @duration grid has no last
             // entry to read. Where it is not known nothing is trimmed, and at
             // most one packet's padding plays at the very end.
-            const mpdEl = doc.querySelector('MPD');
-            const complete = !!mpdEl && (mpdEl.getAttribute('type') || '') === 'static'
-                && doc.querySelectorAll('Period').length === 1;
+            const complete = !!mpdEl && (mpdEl.getAttribute('type') || '') === 'static';
             // A live manifest is read again every minimumUpdatePeriod it
             // declares, within bounds (MPD_REFRESH_FLOOR_MS and _CEIL_MS);
             // one that declares none, or a static one, only near the
@@ -1457,10 +1526,31 @@ export default class SegmentAudioFeed {
             const mupS = mpdEl ? SegmentAudioFeed._isoDurationS(mpdEl.getAttribute('minimumUpdatePeriod')) : null;
             const refreshMs = mupS === null ? MPD_REFRESH_FALLBACK_MS
                 : Math.min(MPD_REFRESH_CEIL_MS, Math.max(MPD_REFRESH_FLOOR_MS, mupS * 1000));
-            const next = { aInitUrl: A.init, aMedia: A.media, aStart: A.start,
-                           segs: A.segs, segDur: A.timeline ? A.segDur : (A.segDur || V.segDur), p0: A.p0,
-                           timeline: A.timeline,
-                           lastN: complete && A.segs.length ? A.segs[A.segs.length - 1].n : null,
+            // every Period's segments, in presentation order, less what a
+            // Period lists past the next one's start; and the last of each
+            // closed Period, which ends its encoder's bitstream (each one
+            // but the newest, and that one too once the show has ended)
+            const allSegs = [], lastNs = [];
+            parts.forEach(function (p, k) {
+                const until = k + 1 < parts.length ? parts[k + 1].start - 1e-6 : Infinity;
+                const kept = p.A.segs.filter(function (g) { return g.t < until; });
+                kept.forEach(function (g) { allSegs.push(g); });
+                if (kept.length && (k + 1 < parts.length || complete)) lastNs.push(kept[kept.length - 1].n);
+            });
+            const partOf = function (n) {
+                const ord = Math.floor(n / PERIOD_N_SPAN);
+                for (let k = 0; k < parts.length; k++) if (parts[k].ord === ord) return parts[k];
+                return parts[0];
+            };
+            const next = { aInitUrl: newestPart.A.init, aInitPk: newestPart.pk,
+                           aMedia: function (n) { return partOf(n).A.media(n); },
+                           // the Period segment n belongs to: its key, start and init
+                           periodOf: function (n) { const p = partOf(n); return { pk: p.pk, start: p.start, init: p.A.init }; },
+                           aStart: A.start,
+                           segs: allSegs, segDur: A.timeline ? A.segDur : (A.segDur || V.segDur),
+                           p0: allSegs.length ? allSegs[0].t : A.p0,
+                           timeline: parts.some(function (p) { return p.A.timeline; }),
+                           lastNs: lastNs,
                            dynamic: dynamic, refreshMs: refreshMs, poll: dynamic && mupS !== null,
                            astMs: SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('availabilityStartTime')),
                            publishMs: SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('publishTime')),
@@ -1720,7 +1810,7 @@ export default class SegmentAudioFeed {
         // copy filed under the new run would stand in for it.
         if (!own && newest && !this.selfFetchAudio) {
             const kept = Object.assign({}, newest, { epoch: pe });
-            this.inits.set(pe + ':' + kept.rep, kept);
+            this.inits.set(this._initKey(pe, kept.rep, kept.pk), kept);
         }
         console.log('SegmentAudioFeed: the picture is on the new encoder run (epoch ' + pe + ')');
         if (!rebuild || this.degraded) return;
@@ -1798,10 +1888,14 @@ export default class SegmentAudioFeed {
     // Fetches the audio init segment of the addressing in hand and takes it
     // (_onFrag). A promise that settles once it is taken, or with the reason
     // it is not.
-    _sfLoadInit() {
+    // per: the Period whose init it is ({ pk, start, init }, sf.periodOf),
+    // the newest one the manifest lists unless given.
+    _sfLoadInit(per) {
         const self = this;
         if (!this._sf) return Promise.reject(new Error('no audio addressing to fetch the init from'));
-        const url = this._sf.aInitUrl;
+        const url = per ? per.init : this._sf.aInitUrl;
+        const pk = per ? per.pk : this._sf.aInitPk;
+        const pStart = per ? per.start : null;
         return fetch(url, { cache: 'no-store' }).then(function (r) {
             if (!r.ok) throw new Error('audio init HTTP ' + r.status);
             return r.arrayBuffer();
@@ -1809,8 +1903,28 @@ export default class SegmentAudioFeed {
             if (self.destroyed) return;
             self._sfInitFails = 0;
             self._onFrag({ request: { mediaType: 'audio', type: 'InitializationSegment', selfFetched: true,
-                                      representationId: '0', url: url }, response: ab });
+                                      representationId: '0', url: url, period: pk, pStart: pStart }, response: ab });
         });
+    }
+
+    // THE INIT OF AN EARLIER PERIOD. _selfFetchSetup downloads the newest
+    // Period's init; a viewer who joins a show while the picture still
+    // plays an earlier Period (its live delay reaches back past the newest
+    // run's start) needs that Period's as well, before any of its chunks
+    // decode. Asked for as its first segment is, once per run and Period,
+    // and again after a failure by the next segment asked for.
+    _sfPeriodInit(sf, per) {
+        if (!per || per.pk === sf.aInitPk) return;
+        if (this.inits.get(this._initKey(sf.epoch, '0', per.pk))) return;
+        const want = sf.epoch + ':' + per.pk;
+        if (this._sfInitsWanted.has(want)) return;
+        this._sfInitsWanted.add(want);
+        const self = this;
+        this._sfLoadInit(per).then(function () {
+            if (!self.destroyed && !self.degraded) self._pump();
+        }).catch(function (e) {
+            console.log('SegmentAudioFeed: the init of Period ' + per.pk + ' failed (' + ((e && e.message) || e) + ')');
+        }).finally(function () { self._sfInitsWanted.delete(want); });
     }
 
     _sfEnsure(elT) {
@@ -2021,6 +2135,9 @@ export default class SegmentAudioFeed {
         let settled = false;
         const settle = function () { if (!settled) { settled = true; sg.fetches--; } };
         const url = sf.aMedia(n);
+        // the Period it belongs to, whose init decodes it
+        const per = sf.periodOf ? sf.periodOf(n) : null;
+        if (per) { sg.pk = per.pk; this._sfPeriodInit(sf, per); }
         let fromCache = false;
         fetch(url, { cache: 'no-store' }).then(function (resp) {
             if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -2039,7 +2156,8 @@ export default class SegmentAudioFeed {
             if (epochAtStart < self.playEpoch) { self._dropIfEmpty(sg); return; }
             self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                       representationId: '0', startTime: t, duration: dur, epoch: epochAtStart,
-                                      last: n === sf.lastN,
+                                      period: per ? per.pk : null, pStart: per ? per.start : null,
+                                      last: sf.lastNs.indexOf(n) >= 0,
                                       url: url, fromCache: fromCache },
                            response: ab });
         }).catch(function (err) {
@@ -2118,16 +2236,21 @@ export default class SegmentAudioFeed {
         // (the feed re-enters here with selfFetched:true to reuse this path)
         if (this.selfFetchAudio && !r.selfFetched) return;
         const rep = String(r.representationId != null ? r.representationId : '0');
+        const per = SegmentAudioFeed._periodOf(r);
 
         if (r.type === 'InitializationSegment') {
             const bytes = new Uint8Array(e.response.slice(0));
             let prev = /** @type {InitRecord|null} */ (null);
-            this.inits.forEach(function (v) { if (v.rep === rep && (!prev || v.epoch > prev.epoch)) prev = v; });
+            this.inits.forEach(function (v) { if (v.rep === rep && (v.pk || '') === per.pk && (!prev || v.epoch > prev.epoch)) prev = v; });
             // A different init on the same representation is an encoder
             // restart: a new epoch, whose sound the picture gets once it is
             // on the new run (_followPicture). Not when the newest init is of an older
             // epoch than the current one: a manifest read has started this
-            // epoch already (_sfLoad), and this is its init.
+            // epoch already (_sfLoad), and this is its init. Only within a
+            // Period: the next Period of a show is the next encoder run on
+            // the same timeline, played into without a jump, and its init
+            // is its own (every run's differs, if only in mvhd's creation
+            // time), not a restart.
             const bumped = !!prev && !this._sameBytes(prev.bytes, bytes) && prev.epoch === this.epoch;
             if (bumped) {
                 this.epoch++;
@@ -2139,7 +2262,7 @@ export default class SegmentAudioFeed {
                 this._epochFrom = this._sf ? this._sf.sentAt : -Infinity;
             }
             // each epoch keeps its own init, which decodes its chunks
-            this.inits.set(this.epoch + ':' + rep, { bytes: bytes, epoch: this.epoch, rep: rep, url: r.url || null,
+            this.inits.set(this._initKey(this.epoch, rep, per.pk), { bytes: bytes, epoch: this.epoch, rep: rep, pk: per.pk, url: r.url || null,
                                                      timecodeScale: this._parseTimecodeScale(bytes) });
             if (bumped) {
                 // no manifest says where the old run began on this route
@@ -2161,6 +2284,8 @@ export default class SegmentAudioFeed {
         this.lastFragAt = performance.now();
         const entry = /** @type {RingEntry} */ ({
             epoch: epoch,
+            // the Period it belongs to, whose init decodes it (_initFor)
+            pk: per.pk, pStart: per.start,
             t: r.startTime,
             dur: (typeof r.duration === 'number' && isFinite(r.duration) && r.duration > 0) ? r.duration : 5,
             bytes: new Uint8Array(e.response.slice(0)),
@@ -2179,6 +2304,7 @@ export default class SegmentAudioFeed {
         if (had && had.bad && this._sameBytes(had.bad, entry.bytes)) return;
         const sg = this._segAt(entry.epoch, entry.t, entry.dur);
         sg.dur = entry.dur;
+        sg.pk = entry.pk;
         entry.seg = sg;
         // A re-request replaces the entry it had (found by its record, so
         // an entry of another epoch between them does not hide it);
@@ -2527,7 +2653,7 @@ export default class SegmentAudioFeed {
             const sg = entry.seg;
             if (sg.buf || sg.decodes || sg.phase !== 'due') continue;
             const prev = sg.alone ? null : this._contiguousPrev(i);
-            if (!prev && entry.t >= JOIN_TOL_S && this._predecessorPending(entry)) continue;
+            if (!prev && !this._atStreamStart(entry) && this._predecessorPending(entry)) continue;
             this._decodeChunk(entry, prev);
         }
     }
@@ -2581,7 +2707,8 @@ export default class SegmentAudioFeed {
         if (this.anchor !== null) return false;
         const startT = playhead + START_LEAD_S + this.outputLatency;
         for (const p of this.segs.values())
-            if (this._downloading(p) && p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S)
+            if (this._downloading(p) && p.epoch === entry.epoch && (p.pk || '') === (entry.pk || '')
+                && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S)
                 return p.t <= startT && startT < entry.t;
         return false;
     }
@@ -2590,7 +2717,8 @@ export default class SegmentAudioFeed {
     // has no bytes to read yet, so it is placed by its manifest times.
     _predecessorPending(entry) {
         for (const p of this.segs.values())
-            if (this._downloading(p) && p.epoch === entry.epoch && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S) return true;
+            if (this._downloading(p) && p.epoch === entry.epoch && (p.pk || '') === (entry.pk || '')
+                && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S) return true;
         return false;
     }
 
@@ -2604,7 +2732,7 @@ export default class SegmentAudioFeed {
     // that do not parse, no init yet) from their media times, within
     // JOIN_TOL_S.
     _adjacent(a, b) {
-        if (a.epoch !== b.epoch) return false;
+        if (a.epoch !== b.epoch || (a.pk || '') !== (b.pk || '')) return false;
         const ta = this._timingOf(a), tb = this._timingOf(b);
         if (ta && tb && ta.end !== null && tb.t0 !== null) return ta.end === tb.t0;
         return Math.abs((a.t + a.dur) - b.t) < JOIN_TOL_S;
@@ -2615,7 +2743,7 @@ export default class SegmentAudioFeed {
     // Read once per entry, and only once its init is in hand.
     _timingOf(entry) {
         if (entry.timing !== undefined) return entry.timing;
-        const info = this._initInfo(this._initFor(entry.epoch));
+        const info = this._initInfo(this._initFor(entry.epoch, entry.pk));
         if (!info) return null;
         try { entry.timing = segmentTiming(entry.bytes, info.trexDuration); }
         catch (e) { entry.timing = null; }
@@ -2642,8 +2770,8 @@ export default class SegmentAudioFeed {
     // WasmOpusBackend.js, presentWindow). decodeAudioData is a whole-file
     // decode and may trim it from any file it is given. One longest Opus
     // packet where the init cannot be read.
-    _preSkipSmp(epoch, sr) {
-        const info = this._initInfo(this._initFor(epoch));
+    _preSkipSmp(epoch, sr, pk) {
+        const info = this._initInfo(this._initFor(epoch, pk));
         if (!info) return Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
         const edit = info.edit ? Math.ceil(info.edit.mediaTime * 48000 / info.timescale) : 0;
         return Math.ceil(Math.max(info.dops.preSkip, edit) * sr / 48000);
@@ -2666,8 +2794,8 @@ export default class SegmentAudioFeed {
     // up to this much off (6.5 ms here); damage that ends a decode early
     // costs at least one whole packet, 960 samples in this stack's 20 ms
     // frames, and is still refused.
-    _frontTrimMostSmp(epoch, sr) {
-        const info = this._initInfo(this._initFor(epoch));
+    _frontTrimMostSmp(epoch, sr, pk) {
+        const info = this._initInfo(this._initFor(epoch, pk));
         if (!info) return Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
         const edit = info.edit ? Math.ceil(info.edit.mediaTime * 48000 / info.timescale) : 0;
         return Math.ceil((info.dops.preSkip + edit) * sr / 48000);
@@ -2684,7 +2812,7 @@ export default class SegmentAudioFeed {
     // durations less one longest Opus packet (MAX_OPUS_PACKET_SMP), which
     // covers this stack's pre-skip (312 samples) and the end padding.
     _fewestDecodedSmp(chunks, sr) {
-        const info = this._initInfo(this._initFor(chunks[0].epoch));
+        const info = this._initInfo(this._initFor(chunks[0].epoch, chunks[0].pk));
         let smp = /** @type {number|null} */ (0);
         for (let i = 0; i < chunks.length && smp !== null; i++) {
             const tm = info ? this._timingOf(chunks[i]) : null;
@@ -2694,7 +2822,7 @@ export default class SegmentAudioFeed {
                 n = Math.min(n, Math.round((tm.end - tm.t0) * 48000 / info.timescale));
             smp += n;
         }
-        if (smp !== null) return Math.floor(smp * sr / 48000) - this._frontTrimMostSmp(chunks[0].epoch, sr) - 1;
+        if (smp !== null) return Math.floor(smp * sr / 48000) - this._frontTrimMostSmp(chunks[0].epoch, sr, chunks[0].pk) - 1;
         let s = 0;
         chunks.forEach(function (c) { s += c.dur; });
         return Math.floor(s * sr) - Math.ceil(MAX_OPUS_PACKET_SMP * sr / 48000);
@@ -2802,7 +2930,7 @@ export default class SegmentAudioFeed {
                 // much more before the first of them, so no less is
                 // discarded.
                 const sr = (ab && ab.sampleRate) || self.ctx.sampleRate;
-                const discard = !prev && entry.t >= JOIN_TOL_S ? Math.round(COLD_DISCARD_SMP * sr / 48000) : 0;
+                const discard = !prev && !self._atStreamStart(entry) ? Math.round(COLD_DISCARD_SMP * sr / 48000) : 0;
                 return { buffer: ab, silencedSmp: discard };
             });
         }
@@ -2810,7 +2938,7 @@ export default class SegmentAudioFeed {
     }
 
     _decodeChunk(entry, prev) {
-        const init = this._initFor(entry.epoch);
+        const init = this._initFor(entry.epoch, entry.pk);
         if (!init) return;
         const key = this._key(entry.epoch, entry.t);
         const sg = entry.seg;
@@ -2876,7 +3004,7 @@ export default class SegmentAudioFeed {
             // not downloaded again.)
             if (self.decodeBackend && err && err.init) {
                 self._badInit = init.bytes;   // and no probe decodes with these bytes (_probeDecode)
-                if (self._initFor(entry.epoch) !== init) self._pump(); else self._giveUp(sg);
+                if (self._initFor(entry.epoch, entry.pk) !== init) self._pump(); else self._giveUp(sg);
                 return;
             }
             // Bytes that have since been replaced (downloaded again by
@@ -3073,7 +3201,8 @@ export default class SegmentAudioFeed {
             if (!err && bytes && !this._sameBytes(sg.bad, bytes))
                 this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: entry.t, duration: entry.dur,
-                                          epoch: entry.epoch, last: entry.last, url: entry.url, fromCache: fromCache },
+                                          epoch: entry.epoch, period: entry.pk, pStart: entry.pStart,
+                                          last: entry.last, url: entry.url, fromCache: fromCache },
                                response: bytes.buffer });
             else this._setPhase(sg, 'failed');
             return;
@@ -3096,7 +3225,8 @@ export default class SegmentAudioFeed {
         }
         this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                   representationId: '0', startTime: entry.t, duration: entry.dur,
-                                  epoch: entry.epoch, last: entry.last, url: entry.url, fromCache: fromCache },
+                                  epoch: entry.epoch, period: entry.pk, pStart: entry.pStart,
+                                          last: entry.last, url: entry.url, fromCache: fromCache },
                        response: bytes.buffer });
     }
 
@@ -3117,15 +3247,45 @@ export default class SegmentAudioFeed {
         return entry.t < listedEnd + 2 * (sf.segDur || entry.dur);
     }
 
+    // The init that decodes a run's chunks of one Period (pk: the Period's
+    // key, '' where none is known; see _periodOf). Each Period of a show
+    // has an init of its own, which may differ in more than its bytes (a
+    // run of another channel count), so a chunk is never decoded with
+    // another Period's.
     /** @returns {InitRecord|null} */
-    _initFor(epoch) {
+    _initFor(epoch, pk) {
+        const want = pk || '';
         let found = /** @type {InitRecord|null} */ (null);
-        this.inits.forEach(function (v) { if (v.epoch === epoch) found = v; });
+        this.inits.forEach(function (v) { if (v.epoch === epoch && (v.pk || '') === want) found = v; });
         if (found) return found;
-        // fall back to the newest init: dash.js may not refetch the init after
-        // an encoder restart when the URL is unchanged
-        this.inits.forEach(function (v) { if (!found || v.epoch > found.epoch) found = v; });
+        // fall back to the newest init of the Period: dash.js may not
+        // refetch the init after an encoder restart when the URL is unchanged
+        this.inits.forEach(function (v) { if ((v.pk || '') === want && (!found || v.epoch > found.epoch)) found = v; });
         return found;
+    }
+
+    // The key an init is kept under: its run, its representation and its
+    // Period.
+    _initKey(epoch, rep, pk) { return epoch + ':' + rep + (pk ? ':' + pk : ''); }
+
+    // Which Period a segment request belongs to: { pk, start }. A
+    // self-fetched one says so (_sfFetch); dash.js's carries it in its
+    // mediaInfo (FragmentRequest.mediaInfo.streamInfo: the Period's id and
+    // start). pk '' and start null where neither does.
+    static _periodOf(r) {
+        if (r.period != null) return { pk: String(r.period), start: typeof r.pStart === 'number' ? r.pStart : null };
+        const si = r.mediaInfo && r.mediaInfo.streamInfo;
+        if (!si || si.id == null) return { pk: '', start: null };
+        return { pk: String(si.id), start: typeof si.start === 'number' && isFinite(si.start) ? si.start : null };
+    }
+
+    // True for a chunk that starts its bitstream: the start of the
+    // presentation, or the first chunk of a Period (each Period of a show
+    // is one encoder run, which started cold there too). A cold decode of
+    // it is exact, and nothing of its front is silenced.
+    _atStreamStart(entry) {
+        if (entry.t < JOIN_TOL_S) return true;
+        return entry.pStart != null && entry.pk !== '' && entry.t - entry.pStart < JOIN_TOL_S;
     }
 
     _storeDecoded(entry, prev, init, ab, key, silencedSmp) {
@@ -3182,7 +3342,7 @@ export default class SegmentAudioFeed {
             // front, and the junction after its last sample is a gap the
             // scheduler places its successor across (_schedule).
             const frontLoss = Math.min(Math.max(0, Math.round(entry.dur * sr) - ab.length),
-                                       this._preSkipSmp(entry.epoch, sr));
+                                       this._preSkipSmp(entry.epoch, sr, entry.pk));
             tEff = entry.t + frontLoss / sr;
             span = ab.length;
         }
@@ -3210,7 +3370,7 @@ export default class SegmentAudioFeed {
         // silence over COLD_FADE_S, on output that has converged. The stream's real start is exempt:
         // there the encoder started cold too, so the decode is exact and
         // nothing is silenced.
-        const cold = !prev && entry.t >= JOIN_TOL_S;
+        const cold = !prev && !this._atStreamStart(entry);
         const skip = Math.min(span, silencedSmp || 0);
         const fadeSmp = skip ? Math.min(span - skip, Math.round(COLD_FADE_S * sr)) : 0;
         for (let c = 0; c < ab.numberOfChannels; c++) {
@@ -4584,13 +4744,22 @@ export default class SegmentAudioFeed {
         const self = this;
         const ready = this._sf && this._sfSegAt(target) ? Promise.resolve()
             : (this._sfLoad(this.mp) || Promise.reject(new Error('dash.js has no source')));
+        // the Period of the segment at target, whose init the probe needs
+        const perAt = function () {
+            const sf = /** @type {Loose|null} */ (self._sf);
+            const g0 = sf && self._sfSegAt(target);
+            return sf && g0 && sf.periodOf ? sf.periodOf(g0.n) : null;
+        };
         return ready.then(function () {
             // an init that could not be read is fetched again: a copy that
             // differs is a new start of the stream (_onFrag), and the same
             // bytes fail the probe in _probeDecode without a decode
-            return self._initFor(self.epoch) && !self._initUnreadable(self._initFor(self.epoch)) ? null : self._sfLoadInit();
+            const per = perAt();
+            const init = self._initFor(self.epoch, per ? per.pk : '');
+            return init && !self._initUnreadable(init) ? null : self._sfLoadInit(per);
         }).then(function () {
-            if (self._initUnreadable(self._initFor(self.epoch))) throw new Error('the audio init cannot be read');
+            const per = perAt();
+            if (self._initUnreadable(self._initFor(self.epoch, per ? per.pk : ''))) throw new Error('the audio init cannot be read');
             const g = self._sf && self._sfSegAt(target);
             if (!g) throw new Error('the manifest has no segment at ' + target.toFixed(2) + ' s');
             // bytes the feed holds already, and that have not failed, are
@@ -4612,9 +4781,11 @@ export default class SegmentAudioFeed {
                 sg.asked = true;
                 const key = sg.key;
                 const before = self._entryFor(key);
+                const per = self._sf && self._sf.periodOf ? self._sf.periodOf(g.n) : null;
                 self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: g.t, duration: g.d,
-                                          last: self._sf != null && g.n === self._sf.lastN,
+                                          period: per ? per.pk : null, pStart: per ? per.start : null,
+                                          last: self._sf != null && self._sf.lastNs.indexOf(g.n) >= 0,
                                           url: url, fromCache: fromCache },
                                response: ab });
                 const entry = self._entryFor(key);
@@ -4669,7 +4840,7 @@ export default class SegmentAudioFeed {
         const key = this._key(entry.epoch, entry.t);
         const sg = entry.seg;
         if (sg.phase === 'failed' || sg.phase === 'refetch') throw new Error('the bytes at ' + entry.t.toFixed(2) + ' s have failed already');
-        const init = this._initFor(entry.epoch);
+        const init = this._initFor(entry.epoch, entry.pk);
         if (!init) throw new Error('no audio init');
         if (this._initUnreadable(init)) throw new Error('the audio init cannot be read');
         const i = this.ring.indexOf(entry);
@@ -4706,7 +4877,7 @@ export default class SegmentAudioFeed {
             // (tests/player-audio, decoder-broken-long); the feed decodes it
             // warm itself once it runs.
             const used = prev && !(r.prevUsed === false) ? prev : null;
-            if (used || entry.t < JOIN_TOL_S) self._storeDecoded(entry, used, init, ab, key, r.silencedSmp || 0);
+            if (used || self._atStreamStart(entry)) self._storeDecoded(entry, used, init, ab, key, r.silencedSmp || 0);
             return true;
         }, function (err) {
             self._decodeEnded(sg);
