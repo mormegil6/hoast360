@@ -50,7 +50,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf72';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf73';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -832,6 +832,8 @@ export class HOAST360 {
         this.videoPlayer.on('loadstart', function () {
             if (!scope._playbackStarted || scope._userPaused) return;
             if (!scope.videoPlayer.paused()) return;
+            // our own attach (_playAfterAttach) plays once dash.js is ready
+            if (scope._attachPlayPending) return;
             console.warn('HOAST360: source reattached while playing (decode-error '
                 + 'recovery); resuming');
             const p = scope.videoPlayer.play();
@@ -999,6 +1001,10 @@ export class HOAST360 {
             // reason given there; only the generic progress-timeout below
             // waits for the tab to become visible again.
             if (document.hidden) return;
+            // An element that has played to its end is not stalled: a live
+            // show that has ended stands still until the page joins the next
+            // one (switchSource), or for good when there is none.
+            if (el && el.ended) { scope._lastProgressAt = Date.now(); return; }
             if (Date.now() - scope._lastProgressAt > STALL_RELOAD_MS) {
                 console.warn('HOAST360: no playback progress for ' + STALL_RELOAD_MS
                     + 'ms while playing and visible - reloading to recover');
@@ -1075,8 +1081,64 @@ export class HOAST360 {
         // most often the visible half of a GPU-process relaunch, after which
         // the tab's audio category is silently wedged; re-arm it here too.
         this._rearmAudioSession();
-        const pr = this.videoPlayer.play();
-        if (pr && pr.catch) pr.catch(function () { /* gesture-gated; the viewer's next tap resumes */ });
+        this._playAfterAttach(mp);
+        return true;
+    }
+
+    // PLAY ONLY ONCE DASH.JS CAN SEE IT. dash.js arms the refresh of a live
+    // manifest on the element's play event (ManifestUpdater, on
+    // PLAYBACK_STARTED; an attach resets it to paused), and after
+    // attachSource it listens for that event only once the new stream is
+    // initialized. A play() straight after the attach comes before that and
+    // is missed, so the manifest is never read again: the picture plays what
+    // the first manifest listed and stops 30 to 40 s later, until the stall
+    // watchdog reloads the page (measured 2026-12-21 in Chrome on both
+    // in-place paths: 8 manifest requests in the 16 s before the attach, none
+    // in the 16 s after). So the play() waits for STREAM_INITIALIZED.
+    _playAfterAttach(mp) {
+        const scope = this;
+        const vp = this.videoPlayer;
+        const ev = (dashjs.MediaPlayer.events && dashjs.MediaPlayer.events.STREAM_INITIALIZED)
+            || 'streamInitialized';
+        this._attachPlayPending = true;
+        const go = function () {
+            try { mp.off(ev, go); } catch (e) { /* reset meanwhile */ }
+            scope._attachPlayPending = false;
+            const pr = vp.play();
+            if (pr && pr.catch) pr.catch(function () { /* gesture-gated; the viewer's next tap resumes */ });
+        };
+        mp.on(ev, go);
+    }
+
+    // THE NEXT SHOW, JOINED IN PLACE. A live show that has ended (its
+    // manifest turned static and the element played to its end) is followed
+    // by the next show, at the same address or another, and the page asks
+    // for it here. A reload would cost the viewer a tap: the browser lets the
+    // sound start only from a gesture, and a reloaded page has had none. The
+    // source is attached again as in _recoverInPlace, and the audio graph and
+    // the feed stay: to the feed the new show is a new run (another
+    // availabilityStartTime), which it follows once the picture is there.
+    // Only for a show of the order the graph was built for: the graph cannot
+    // change order while it plays (_onFeedReady), so the page reloads for
+    // another. Returns false when there is no player to attach to.
+    switchSource(url) {
+        const mp = this.videoPlayer && this.videoPlayer.dash
+            && this.videoPlayer.dash.mediaPlayer;
+        if (!mp || !url) return false;
+        console.log('HOAST360: joining the next show (' + url + ')');
+        try {
+            mp.attachSource(url);
+        } catch (e) {
+            return false;
+        }
+        this._lastProgressAt = Date.now();
+        this._inPlaceRecoveryTried = false;
+        try { this.videoPlayer.error(null); } catch (e) { /* overlay only */ }
+        try {
+            const f = this.audioFeed;
+            if (f && typeof f.reanchor === 'function') f.reanchor();
+        } catch (e) { /* the feed keeps its own watchers */ }
+        this._playAfterAttach(mp);
         return true;
     }
 

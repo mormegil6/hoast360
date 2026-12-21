@@ -1553,8 +1553,13 @@ export default class SegmentAudioFeed {
                            lastNs: lastNs,
                            dynamic: dynamic, refreshMs: refreshMs, poll: dynamic && mupS !== null,
                            astMs: SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('availabilityStartTime')),
+                           // the run it is of: its own availabilityStartTime,
+                           // or, for a show that has ended (a static manifest
+                           // has none), the one the show had (_showMove)
+                           runAstMs: null,
                            publishMs: SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('publishTime')),
                            sentAt: sentAt };
+            next.runAstMs = next.astMs !== null ? next.astMs : (prevSf ? prevSf.runAstMs : null);
             if (next.dynamic && next.astMs !== null) self._sfLastAstMs = next.astMs;
             // AN OLDER MANIFEST THAN THE ONE IN HAND is not taken: a cache or
             // a second origin can answer with a copy written before the last
@@ -1623,7 +1628,7 @@ export default class SegmentAudioFeed {
             // live-stale-manifest-nopub). A new availabilityStartTime is a
             // new run whatever its list says.
             const rebased = !!prevSf && self._isRebased(prevSf, next);
-            const astMove = SegmentAudioFeed._astMove(prevSf, next);
+            const astMove = SegmentAudioFeed._showMove(prevSf, next) || SegmentAudioFeed._astMove(prevSf, next);
             if (rebased && astMove !== 1 && astMove !== -1) {
                 let writtenS = 0;
                 for (let i = 0; i < next.segs.length; i++) writtenS += next.segs[i].d;
@@ -1838,6 +1843,19 @@ export default class SegmentAudioFeed {
     // before it had written that segment, which took at least that long
     // after its start, so a value written another way, or one that moves by
     // a millisecond, is the same run (tests/player-audio, live-ast-rewritten).
+    // 1 when b is the next show after a show that has ended: a is static
+    // (the end of a show turns its manifest static, earshot's dash-end.sh)
+    // and b is live with another availabilityStartTime than the show a
+    // ended (runAstMs). Both shows start at presentation time 0 and number
+    // their segments from 1, so the numbers can map to the same times in
+    // both and the list alone does not tell them apart; taken for the same
+    // run, the new show's sound was filed beside the old show's at the same
+    // times. 0 otherwise.
+    static _showMove(a, b) {
+        if (!a || !b || a.dynamic || !b.dynamic || a.runAstMs == null || b.astMs === null) return 0;
+        return Math.abs(b.astMs - a.runAstMs) >= SegmentAudioFeed._runTolMs(a, b) ? 1 : 0;
+    }
+
     static _astMove(a, b) {
         if (!a || !b || a.astMs === null || b.astMs === null) return null;
         const tolMs = SegmentAudioFeed._runTolMs(a, b);
@@ -3408,6 +3426,7 @@ export default class SegmentAudioFeed {
     // does not take.
     _isRebased(prevSf, next) {
         if (!prevSf) return false;
+        if (SegmentAudioFeed._showMove(prevSf, next) === 1) return true;
         const a = prevSf.segs, b = next.segs;
         if (prevSf.dynamic && next.dynamic) {
             const move = SegmentAudioFeed._astMove(prevSf, next);
