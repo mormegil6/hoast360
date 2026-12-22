@@ -188,8 +188,8 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
     // so far dropped that set by itself only because ffmpeg spells the codec
     // "opus": isTypeSupported is false for it and true for "Opus", the
     // RFC 6381 spelling (the sample entry, case sensitive) that GPAC writes
-    // and FFmpeg will write once pull request 27032 is merged. iOS already
-    // answers true for "opus". The filter matches either spelling.
+    // and FFmpeg will write once pull request 27030 or 27032 is merged. iOS
+    // already answers true for "opus". The filter matches either spelling.
     // Read at manifest time, not here: _feedBackend is the owning instance's
     // decision, and on the native backend and in Firefox the element's audio
     // IS the programme and must stay.
