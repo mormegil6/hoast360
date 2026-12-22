@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..b945f7e 100644
+index 4ecc55a..fa425b9 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -14173,7 +14173,18 @@ function TimelineSegmentsGetter(config, isDynamic) {
@@ -59,7 +59,25 @@ index 4ecc55a..b945f7e 100644
      }
    }
  
-@@ -29122,15 +29150,25 @@ function MediaSourceController() {
+@@ -28049,6 +28077,17 @@ function GapController() {
+     gapHandlerInterval = null;
+     lastGapJumpPosition = NaN;
+     wallclockTicked = 0;
++    // HOAST360 patch: cancel a gap jump scheduled before the reset. Upstream
++    // drops the handle without clearTimeout, and attachSource() resets this
++    // controller and reuses it, so a jump scheduled in a live show before an
++    // in-place attach (switchSource, the rejoin after a sender came back)
++    // fired in the new source and seeked it back to the old gap end: 40 s
++    // back in Safari, 44 s after the rejoin (measured 2026-12-22). 5.3.0 and
++    // the development branch have the same defect; drop this hunk once a
++    // release carries the fix.
++    if (jumpTimeoutHandler) {
++      clearTimeout(jumpTimeoutHandler);
++    }
+     jumpTimeoutHandler = null;
+     trackSwitchByMediaType = {};
+   }
+@@ -29122,15 +29161,25 @@ function MediaSourceController() {
      var hasMediaSource = ('MediaSource' in window);
      var hasManagedMediaSource = ('ManagedMediaSource' in window);
  
@@ -90,7 +108,7 @@ index 4ecc55a..b945f7e 100644
      } else if (hasWebKit) {
        mediaSource = new WebKitMediaSource();
        logger.info("Created WebkitMediaSource");
-@@ -29141,10 +29179,17 @@ function MediaSourceController() {
+@@ -29141,10 +29190,17 @@ function MediaSourceController() {
  
    function attachMediaSource(videoModel) {
      var objectURL = window.URL.createObjectURL(mediaSource);
@@ -109,7 +127,7 @@ index 4ecc55a..b945f7e 100644
        mediaSource.addEventListener('startstreaming', function () {
          eventBus.trigger(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_3__["default"].MANAGED_MEDIA_SOURCE_START_STREAMING);
        });
-@@ -30453,7 +30498,20 @@ function ScheduleController(config) {
+@@ -30453,7 +30509,20 @@ function ScheduleController(config) {
  
    function _shouldScheduleNextRequest() {
      try {
@@ -131,7 +149,7 @@ index 4ecc55a..b945f7e 100644
          return false;
        }
  
-@@ -52826,6 +52884,14 @@ function TextSourceBuffer(config) {
+@@ -52826,6 +52895,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -146,7 +164,7 @@ index 4ecc55a..b945f7e 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55048,19 @@ function BoxParser() {
+@@ -54982,6 +55059,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
