@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..fa425b9 100644
+index 4ecc55a..793e333 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -14173,7 +14173,18 @@ function TimelineSegmentsGetter(config, isDynamic) {
@@ -149,7 +149,56 @@ index 4ecc55a..fa425b9 100644
          return false;
        }
  
-@@ -52826,6 +52895,14 @@ function TextSourceBuffer(config) {
+@@ -32261,7 +32330,17 @@ function StreamController() {
+ 
+   function _handleMediaErrorDecode() {
+     logger.warn('A MEDIA_ERR_DECODE occured: Resetting the MediaSource');
+-    var time = playbackController.getTime(); // Deactivate the current stream.
++    // HOAST360 patch: resume inside the DVR window of the manifest dash.js now
++    // holds. Upstream resumes at the element's time with an internal seek, whose
++    // seeking event PlaybackController ignores. Under a manifest that replaced
++    // the timeline (a new show at the same address under ffmpeg) that time lies
++    // past the new window: the element moved itself to the end of its seekable
++    // range while the StreamProcessors requested segments at the old time, and
++    // the picture stood at readyState 1 until the page rejoined the show 22 s
++    // later (measured 2026-12-22). The rule is updateCurrentTime's for a stalled
++    // picture. Written for dash.js upstream as well (StreamController
++    // _getResumeTimeInsideDvrWindow); drop this hunk once a release carries it.
++    var time = _getResumeTimeInsideDvrWindow(playbackController.getTime()); // Deactivate the current stream.
+ 
+     activeStream.deactivate(false); // Reset MSE
+ 
+@@ -32270,6 +32349,29 @@ function StreamController() {
+     _openMediaSource(time, false, false);
+   }
+ 
++  function _getResumeTimeInsideDvrWindow(time) {
++    if (isNaN(time) || !adapter.getIsDynamic()) {
++      return time;
++    }
++
++    var dvrInfo = dashMetrics.getCurrentDVRInfo();
++    var range = dvrInfo ? dvrInfo.range : null;
++
++    if (!range || isNaN(range.start) || isNaN(range.end)) {
++      return time;
++    }
++
++    if (time > range.end) {
++      return Math.max(range.end - playbackController.getLiveDelay(), range.start);
++    }
++
++    if (time < range.start) {
++      return range.start;
++    }
++
++    return time;
++  }
++
+   function getActiveStreamInfo() {
+     return activeStream ? activeStream.getStreamInfo() : null;
+   }
+@@ -52826,6 +52928,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -164,7 +213,7 @@ index 4ecc55a..fa425b9 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55059,19 @@ function BoxParser() {
+@@ -54982,6 +55092,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
