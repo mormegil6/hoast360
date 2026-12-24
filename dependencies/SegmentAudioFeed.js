@@ -1347,8 +1347,12 @@ export default class SegmentAudioFeed {
                 rej(new Error('MPD read timed out after ' + MPD_READ_TIMEOUT_MS + 'ms'));
             }, MPD_READ_TIMEOUT_MS);
         });
+        // the origin's clock when it answered (the Date header), for a
+        // timeline whose end is only "now" (nowS below)
+        let servedMs = /** @type {number|null} */ (null);
         const read = fetch(mpdUrl, ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' }).then(function (r) {
             if (!r.ok) throw new Error('MPD HTTP ' + r.status);
+            try { servedMs = SegmentAudioFeed._dateMs(r.headers.get('date')); } catch (e) { /* no headers to read */ }
             return r.text();
         });
         return Promise.race([read, timedOut]).finally(function () { clearTimeout(timer); }).then(function (xml) {
@@ -1423,9 +1427,22 @@ export default class SegmentAudioFeed {
                 const n = acc ? parseInt(acc.getAttribute('value') || '', 10) : NaN;
                 return isFinite(n) ? n : -1;
             };
+            // NOW, in presentation seconds, where a live timeline whose last S
+            // element has a negative @r ends for this read: the segments that
+            // end by then are available (ISO/IEC 23009-1 5.3.9.5.3), and the
+            // next read lists what came after. By the origin's clock, which
+            // availabilityStartTime is written by: the later of publishTime
+            // and the answer's Date header, both at or before the true time
+            // there. The device's own clock only where neither is given, as
+            // it may be off by minutes.
+            const originMs = [servedMs, SegmentAudioFeed._dateMs(mpdEl && mpdEl.getAttribute('publishTime'))]
+                .filter(function (v) { return v !== null; });
+            const nowS = astNow === null ? null
+                : ((originMs.length ? Math.max.apply(null, originMs) : Date.now()) - astNow) / 1000;
             // as: the set; base: what its Period adds to each segment number;
-            // pStart: its Period's start, in presentation seconds
-            const tpl = function (as, base, pStart) {
+            // pStart, pEnd: its Period's start and end, in presentation
+            // seconds, the end null where it is still open
+            const tpl = function (as, base, pStart, pEnd) {
                 const st = as.querySelector('SegmentTemplate');
                 if (!st) throw new Error('no SegmentTemplate (self-fetch supports the template shape this stack ships)');
                 const rep = as.querySelector('Representation');
@@ -1457,9 +1474,24 @@ export default class SegmentAudioFeed {
                         const tAttr = S.getAttribute('t');
                         if (tAttr !== null) tTicks = parseFloat(tAttr);
                         const d = parseFloat(S.getAttribute('d') || '0');
-                        const reps = parseInt(S.getAttribute('r') || '0', 10) + 1;
+                        if (tTicks === null) tTicks = 0;
+                        const r = parseInt(S.getAttribute('r') || '0', 10);
+                        let reps = r + 1;
+                        // A negative @r repeats @d until the next S@t or, for
+                        // the last S element, until the end of the Period or
+                        // the next MPD update (ISO/IEC 23009-1 5.3.9.6).
+                        // DASH-IF IOP 4.3 4.4.3.4 asks for one at the end of
+                        // every live timeline. Read as r + 1 = 0 segments, it
+                        // left the sound out of the whole run.
+                        if (r < 0 && d > 0) {
+                            const nextT = i + 1 < ss.length ? ss[i + 1].getAttribute('t') : null;
+                            const at = pStart + tTicks / ts - pto;
+                            if (nextT !== null) reps = Math.ceil((parseFloat(nextT) - tTicks) / d - 1e-6);
+                            else if (pEnd !== null) reps = Math.ceil((pEnd - at) * ts / d - 1e-6);
+                            else if (nowS !== null) reps = Math.floor((nowS - at) * ts / d + 1e-6);
+                            else reps = 1;
+                        }
                         for (let k = 0; k < reps; k++) {
-                            if (tTicks === null) tTicks = 0;
                             segs.push({ n: base + n++, t: pStart + tTicks / ts - pto, d: d / ts });
                             tTicks += d;
                         }
@@ -1483,12 +1515,18 @@ export default class SegmentAudioFeed {
             // (5.3.2.1), or the presentation's start for the first
             const periodEls = Array.prototype.slice.call(doc.querySelectorAll('Period'));
             const parts = [];   // { pk, ord, start, A, V }
+            const presDur = mpdEl ? SegmentAudioFeed._isoDurationS(mpdEl.getAttribute('mediaPresentationDuration')) : null;
             let prevEnd = /** @type {number|null} */ (null), audioSetsSeen = 0;
             (periodEls.length ? periodEls : [doc]).forEach(function (P, i) {
                 const own = P === doc ? null : SegmentAudioFeed._isoDurationS(P.getAttribute('start'));
                 const dur = P === doc ? null : SegmentAudioFeed._isoDurationS(P.getAttribute('duration'));
                 const start = own !== null ? own : (prevEnd !== null ? prevEnd : 0);
                 prevEnd = dur !== null ? start + dur : null;
+                // where the Period ends: its own duration, the next one's
+                // start, or, for the last, the presentation's end
+                const nextStart = i + 1 < periodEls.length
+                    ? SegmentAudioFeed._isoDurationS(periodEls[i + 1].getAttribute('start')) : presDur;
+                const end = prevEnd !== null ? prevEnd : nextStart;
                 const sets = pickSets(P);
                 if (!sets.a || !sets.v) return;
                 audioSetsSeen = sets.n;
@@ -1501,7 +1539,7 @@ export default class SegmentAudioFeed {
                     ord = o1;
                 }
                 parts.push({ pk: pk, ord: ord, start: start, sets: sets,
-                             A: tpl(sets.a, ord * PERIOD_N_SPAN, start), V: tpl(sets.v, ord * PERIOD_N_SPAN, start) });
+                             A: tpl(sets.a, ord * PERIOD_N_SPAN, start, end), V: tpl(sets.v, ord * PERIOD_N_SPAN, start, end) });
             });
             if (!parts.length) throw new Error('MPD lacks an audio+video AdaptationSet pair');
             const newestPart = parts[parts.length - 1];
