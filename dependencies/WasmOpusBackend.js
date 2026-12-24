@@ -289,21 +289,25 @@ export function parseDops(ab) {
 }
 
 // What the init segment says about timing: the track's timescale (mdhd), the
-// movie's (mvhd), the first edit that is not empty (elst), and trex's default
-// sample duration. The init is expected to hold the one Opus track.
+// movie's (mvhd), the first edit that is not empty (elst) and the empty edits
+// before it, and trex's default sample duration. The init is expected to hold
+// the one Opus track.
 /**
  * @typedef {object} InitInfo
  * @property {ReturnType<typeof parseDops>} dops
  * @property {number} timescale       the track's (mdhd)
  * @property {number} movieTimescale  the movie's (mvhd), which elst counts in
  * @property {{ mediaTime: number, segmentDuration: number }|null} edit  the first edit that is not empty
+ * @property {number} emptyTicks  the empty edits before it (media_time -1), which delay the
+ *     track, converted to the track's timescale; 0 where there are none
  * @property {number|null} trexDuration  trex's default sample duration
  */
 /** @returns {InitInfo} */
 export function parseInit(ab) {
     const dv = new DataView(ab);
     /** @type {InitInfo} */
-    const out = { dops: parseDops(ab), timescale: 48000, movieTimescale: 1000, edit: null, trexDuration: null };
+    const out = { dops: parseDops(ab), timescale: 48000, movieTimescale: 1000, edit: null, emptyTicks: 0, trexDuration: null };
+    let emptyMovie = 0;   // in the movie's timescale until both timescales are known
     function ts(b) { return dv.getUint32(b.s + (dv.getUint8(b.s) === 1 ? 20 : 12)); }
     for (const moov of boxes(dv, 0)) {
         if (moov.t !== 'moov') continue;
@@ -324,13 +328,14 @@ export function parseInit(ab) {
                     const dur = v === 1 ? Number(dv.getBigUint64(p)) : dv.getUint32(p);
                     const mt = v === 1 ? Number(dv.getBigInt64(p + 8)) : dv.getInt32(p + 4);
                     p += v === 1 ? 20 : 12;
-                    if (mt === -1) continue;   // an empty edit delays the track, it trims nothing
+                    if (mt === -1) { emptyMovie += dur; continue; }   // an empty edit delays the track, it trims nothing
                     out.edit = { mediaTime: mt, segmentDuration: dur };
                     break;
                 }
             }
         }
     }
+    out.emptyTicks = emptyMovie * out.timescale / out.movieTimescale;
     return out;
 }
 

@@ -455,6 +455,9 @@ const HANDOVER_LEAD_S = 0.25;
  * @property {number|null} pStart  that Period's start, in presentation seconds
  * @property {number} t
  * @property {number} dur
+ * @property {number|null} mst  the manifest's start for it in media time, seconds (dash.js's
+ *     FragmentRequest.mediaStartTime: t less the Period's start plus its presentationTimeOffset),
+ *     null where the request does not carry one (_containerPlace)
  * @property {Uint8Array} bytes
  * @property {boolean} last
  * @property {string|null} url
@@ -641,7 +644,7 @@ export default class SegmentAudioFeed {
         this._decodeCostS = 0.3;      // recent decode duration (moving average)
         this.counters = { decodes: 0, decodeFails: 0, resyncs: 0, steps: 0, fine: 0, fineSmp: 0, holes: 0, epochBumps: 0,
             xfades: 0, fadedJoins: 0, coldFronts: 0, handovers: 0, probes: 0, recoveries: 0, badPhase: 0, badRecord: 0,
-            staleManifests: 0 };
+            staleManifests: 0, placedByContainer: 0, containerFar: 0 };
         // media times of the first faded joins, for after-the-fact diagnosis
         // of which junctions were not seamless. Bounded; diagnostics only.
         /** @type {number[]} */
@@ -1545,7 +1548,7 @@ export default class SegmentAudioFeed {
             const next = { aInitUrl: newestPart.A.init, aInitPk: newestPart.pk,
                            aMedia: function (n) { return partOf(n).A.media(n); },
                            // the Period segment n belongs to: its key, start and init
-                           periodOf: function (n) { const p = partOf(n); return { pk: p.pk, start: p.start, init: p.A.init }; },
+                           periodOf: function (n) { const p = partOf(n); return { pk: p.pk, start: p.start, init: p.A.init, pto: p.A.pto }; },
                            aStart: A.start,
                            segs: allSegs, segDur: A.timeline ? A.segDur : (A.segDur || V.segDur),
                            p0: allSegs.length ? allSegs[0].t : A.p0,
@@ -2174,6 +2177,7 @@ export default class SegmentAudioFeed {
             if (epochAtStart < self.playEpoch) { self._dropIfEmpty(sg); return; }
             self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                       representationId: '0', startTime: t, duration: dur, epoch: epochAtStart,
+                                      mediaStartTime: SegmentAudioFeed._mediaStart(t, per),
                                       period: per ? per.pk : null, pStart: per ? per.start : null,
                                       last: sf.lastNs.indexOf(n) >= 0,
                                       url: url, fromCache: fromCache },
@@ -2306,6 +2310,7 @@ export default class SegmentAudioFeed {
             pk: per.pk, pStart: per.start,
             t: r.startTime,
             dur: (typeof r.duration === 'number' && isFinite(r.duration) && r.duration > 0) ? r.duration : 5,
+            mst: (typeof r.mediaStartTime === 'number' && isFinite(r.mediaStartTime)) ? r.mediaStartTime : null,
             bytes: new Uint8Array(e.response.slice(0)),
             last: !!r.last,
             // where to download it again if its bytes cannot be decoded
@@ -3219,6 +3224,7 @@ export default class SegmentAudioFeed {
             if (!err && bytes && !this._sameBytes(sg.bad, bytes))
                 this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: entry.t, duration: entry.dur,
+                                          mediaStartTime: entry.mst,
                                           epoch: entry.epoch, period: entry.pk, pStart: entry.pStart,
                                           last: entry.last, url: entry.url, fromCache: fromCache },
                                response: bytes.buffer });
@@ -3243,6 +3249,7 @@ export default class SegmentAudioFeed {
         }
         this._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                   representationId: '0', startTime: entry.t, duration: entry.dur,
+                                  mediaStartTime: entry.mst,
                                   epoch: entry.epoch, period: entry.pk, pStart: entry.pStart,
                                           last: entry.last, url: entry.url, fromCache: fromCache },
                        response: bytes.buffer });
@@ -3297,6 +3304,16 @@ export default class SegmentAudioFeed {
         return { pk: String(si.id), start: typeof si.start === 'number' && isFinite(si.start) ? si.start : null };
     }
 
+    // The media time, in seconds, at which the manifest starts a segment the
+    // feed fetches itself, as dash.js gives it for its own requests
+    // (FragmentRequest.mediaStartTime): its presentation time t less its
+    // Period's start, plus the Period's presentationTimeOffset (ISO/IEC
+    // 23009-1 7.2.1). Null where the Period is not known.
+    static _mediaStart(t, per) {
+        if (!per || typeof per.start !== 'number' || !isFinite(per.start)) return null;
+        return t - per.start + (typeof per.pto === 'number' && isFinite(per.pto) ? per.pto : 0);
+    }
+
     // True for a chunk that starts its bitstream: the start of the
     // presentation, or the first chunk of a Period (each Period of a show
     // is one encoder run, which started cold there too). A cold decode of
@@ -3306,13 +3323,63 @@ export default class SegmentAudioFeed {
         return entry.pStart != null && entry.pk !== '' && entry.t - entry.pStart < JOIN_TOL_S;
     }
 
+    // WHERE A SEGMENT'S OWN CONTAINER PUTS IT: { t, dur } in presentation
+    // seconds, or null to place it by the manifest. Its first sample's decode
+    // time (tfdt) and the decode time just past its last (segmentTiming),
+    // made presentation times by the init's edit list (the empty edits delay
+    // the track, the first media edit's media_time is where presentation
+    // starts; the part of a segment before that start is trimmed by the
+    // decoder, so a segment that holds it starts there), and moved onto the
+    // manifest's timeline by the difference between the segment's media time
+    // there (mst, dash.js's mediaStartTime) and its presentation time (t).
+    // ISO/IEC 23009-1 7.2.1: with a SegmentTimeline the MPD start time "shall
+    // provide exactly the Media Presentation time", with @duration it
+    // "should provide an approximation", off by at most half a segment. The
+    // @duration grid starts every segment on the nominal mark, and a
+    // packager that trims the Opus pre-skip with an edit list (ffmpeg, GPAC)
+    // starts the media 312 samples earlier: placed by the grid, the sound
+    // came 6.5 ms after the picture, whose frames MSE places by their own
+    // container times (tests/player-audio, duration-container-time). Every
+    // SegmentTimeline of the stack's packagers (ffmpeg live and VOD, Shaka
+    // Packager, GPAC, with and without empty edits) agrees with its
+    // containers to the sample (measured 2026-12-23 on 210 manifests), so
+    // there this changes nothing. A difference beyond half the segment is
+    // not the manifest's approximation but a manifest of other media (a
+    // segment overwritten under the same name), and the manifest is kept.
+    _containerPlace(entry) {
+        if (entry.mst === null || entry.mst === undefined) return null;
+        const info = this._initInfo(this._initFor(entry.epoch, entry.pk));
+        const tm = info ? this._timingOf(entry) : null;
+        if (!tm || tm.t0 === null || tm.end === null || !(info.timescale > 0)) return null;
+        const ts = info.timescale;
+        const mt = info.edit ? info.edit.mediaTime : 0;
+        const empty = info.emptyTicks || 0;
+        const start = (Math.max(tm.t0, mt) - mt + empty) / ts;
+        const end = (tm.end - mt + empty) / ts;
+        if (!(end > start)) return null;
+        const shift = start - entry.mst;
+        if (!(Math.abs(shift) <= entry.dur / 2)) {
+            if (this.counters.containerFar++ === 0)
+                console.warn('SegmentAudioFeed: the segment at ' + entry.t.toFixed(3) + ' s starts '
+                    + (shift * 1000).toFixed(1) + ' ms from where the manifest puts it, more than half its'
+                    + ' duration; placed by the manifest');
+            return null;
+        }
+        this.counters.placedByContainer++;
+        return { t: entry.t + shift, dur: end - start };
+    }
+
     _storeDecoded(entry, prev, init, ab, key, silencedSmp) {
         // The buffer's own rate: decodeAudioData resamples to the context rate
         // so this is identical on the native path, but the WASM backend returns
         // the stream's 48 kHz and the source nodes resample on playout instead.
         const sr = ab.sampleRate || this.ctx.sampleRate;
         let offset = 0, preSmp = 0;
-        let tEff = entry.t;
+        // Where the segment's own container puts it, where that can be read
+        // and lies within the manifest's tolerance (_containerPlace), and
+        // where the manifest does otherwise.
+        const place = this._containerPlace(entry) || { t: entry.t, dur: entry.dur };
+        let tEff = place.t;
         let span;
         if (prev) {
             // TAIL-ANCHORED: the decode ends exactly at this chunk's end, so
@@ -3330,8 +3397,8 @@ export default class SegmentAudioFeed {
             // re-introduces the exact misplacement tail-anchoring removes.
             // Copying from an arbitrary sample offset is fine - frame
             // alignment is a decoder concern and decode already happened.
-            offset = Math.max(0, ab.length - Math.round(entry.dur * sr));
-            span = Math.min(ab.length - offset, Math.round(entry.dur * sr));
+            offset = Math.max(0, ab.length - Math.round(place.dur * sr));
+            span = Math.min(ab.length - offset, Math.round(place.dur * sr));
             // keep a crossfade pre-roll of the previous chunk's tail; identical
             // content to what the previous node plays there, by construction
             preSmp = Math.min(XF_SMP, offset);
@@ -3359,9 +3426,9 @@ export default class SegmentAudioFeed {
             // chromium-cold-decode-stops-short). The chunk is placed by its
             // front, and the junction after its last sample is a gap the
             // scheduler places its successor across (_schedule).
-            const frontLoss = Math.min(Math.max(0, Math.round(entry.dur * sr) - ab.length),
+            const frontLoss = Math.min(Math.max(0, Math.round(place.dur * sr) - ab.length),
                                        this._preSkipSmp(entry.epoch, sr, entry.pk));
-            tEff = entry.t + frontLoss / sr;
+            tEff = place.t + frontLoss / sr;
             span = ab.length;
         }
         if (span <= 0) return;
@@ -4803,6 +4870,7 @@ export default class SegmentAudioFeed {
                 const per = self._sf && self._sf.periodOf ? self._sf.periodOf(g.n) : null;
                 self._onFrag({ request: { mediaType: 'audio', type: 'MediaSegment', selfFetched: true,
                                           representationId: '0', startTime: g.t, duration: g.d,
+                                          mediaStartTime: SegmentAudioFeed._mediaStart(g.t, per),
                                           period: per ? per.pk : null, pStart: per ? per.start : null,
                                           last: self._sf != null && self._sf.lastNs.indexOf(g.n) >= 0,
                                           url: url, fromCache: fromCache },
