@@ -1,8 +1,96 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..793e333 100644
+index 4ecc55a..93df060 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
-@@ -14173,7 +14173,18 @@ function TimelineSegmentsGetter(config, isDynamic) {
+@@ -3903,6 +3903,9 @@ function Settings() {
+       applyServiceDescription: true,
+       applyProducerReferenceTime: true,
+       applyContentSteering: true,
++      // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1): true restores
++      // the 4.7.4 behaviour of ignoring the final static manifest.
++      ignoreFinalStaticManifestOnDynamicToStaticTransition: false,
+       eventControllerRefreshDelay: 100,
+       enableManifestDurationMismatchFix: true,
+       parseInbandPrft: false,
+@@ -9073,6 +9076,11 @@ function RepresentationController(config) {
+     return type;
+   }
+ 
++  // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
++  function setIsDynamic(value) {
++    isDynamic = value;
++  }
++
+   function checkConfig() {
+     if (!abrController || !dashMetrics || !playbackController || !timelineConverter) {
+       throw new Error(_streaming_constants_Constants__WEBPACK_IMPORTED_MODULE_0__["default"].MISSING_CONFIG_ERROR);
+@@ -9336,6 +9344,7 @@ function RepresentationController(config) {
+     getCurrentRepresentationInfo: getCurrentRepresentationInfo,
+     getRepresentationForQuality: getRepresentationForQuality,
+     prepareQualityChange: prepareQualityChange,
++    setIsDynamic: setIsDynamic,
+     reset: reset
+   };
+   setup();
+@@ -13875,23 +13884,29 @@ function TimelineConverter() {
+   }
+ 
+   function _calcTimeshiftBufferForStaticManifest(streams) {
+-    // Static Range Finder. We iterate over all periods and return the total duration
++    // Static Range Finder. Account for periods that are not contiguous.
++    // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
+     var range = {
+       start: NaN,
+       end: NaN
+     };
+-    var duration = 0;
+     var start = NaN;
++    var end = NaN;
+     streams.forEach(function (stream) {
+       var streamInfo = stream.getStreamInfo();
+-      duration += streamInfo.duration;
+ 
+       if (isNaN(start) || streamInfo.start < start) {
+         start = streamInfo.start;
+       }
++
++      var streamEnd = streamInfo.start + streamInfo.duration;
++
++      if (isNaN(end) || streamEnd > end) {
++        end = streamEnd;
++      }
+     });
+     range.start = start;
+-    range.end = start + duration;
++    range.end = end;
+     return range;
+   }
+ 
+@@ -14058,6 +14073,23 @@ function TimelineConverter() {
+         repeat = segment.r;
+       }
+ 
++      // HOAST360 patch: a negative @r repeats until the next S@t or, for the
++      // last S element, until the end of the Period or the next MPD update
++      // (ISO/IEC 23009-1, 5.3.9.6). Counted as 0 s, it collapsed the DVR
++      // window to its start under a short time-shift buffer.
++      if (repeat < 0) {
++        var nextSegment = segments[i + 1];
++
++        if (nextSegment && !isNaN(nextSegment.t)) {
++          d = nextSegment.t - enhancedSegmentTime;
++          continue;
++        }
++
++        var period = voRepresentation.adaptation.period;
++        range.end = isFinite(period.duration) ? period.start + period.duration : Number.POSITIVE_INFINITY;
++        return range;
++      }
++
+       d += segment.d * (1 + repeat);
+     }
+ 
+@@ -14173,7 +14205,18 @@ function TimelineSegmentsGetter(config, isDynamic) {
      }
  
      var base = representation.adaptation.period.mpd.manifest.Period_asArray[representation.adaptation.period.index].AdaptationSet_asArray[representation.adaptation.index].Representation_asArray[representation.index].SegmentTemplate || representation.adaptation.period.mpd.manifest.Period_asArray[representation.adaptation.period.index].AdaptationSet_asArray[representation.adaptation.index].Representation_asArray[representation.index].SegmentList;
@@ -22,7 +110,7 @@ index 4ecc55a..793e333 100644
      var time = 0;
      var scaledTime = 0;
      var availableSegments = 0;
-@@ -14219,7 +14230,14 @@ function TimelineSegmentsGetter(config, isDynamic) {
+@@ -14219,7 +14262,14 @@ function TimelineSegmentsGetter(config, isDynamic) {
  
    function iterateSegments(representation, iterFunc) {
      var base = representation.adaptation.period.mpd.manifest.Period_asArray[representation.adaptation.period.index].AdaptationSet_asArray[representation.adaptation.index].Representation_asArray[representation.index].SegmentTemplate || representation.adaptation.period.mpd.manifest.Period_asArray[representation.adaptation.period.index].AdaptationSet_asArray[representation.adaptation.index].Representation_asArray[representation.index].SegmentList;
@@ -38,7 +126,46 @@ index 4ecc55a..793e333 100644
      var list = base.SegmentURL_asArray;
      var time = 0;
      var relativeIdx = -1;
-@@ -16703,8 +16721,18 @@ function ManifestUpdater() {
+@@ -14275,8 +14325,10 @@ function TimelineSegmentsGetter(config, isDynamic) {
+           availabilityEnd = representation.adaptation.period.start + representation.adaptation.period.duration;
+         } else {
+           // use DVR window
+-          var dvrWindow = dashMetrics.getCurrentDVRInfo();
+-          availabilityEnd = !isNaN(dvrWindow.end) ? dvrWindow.end : 0;
++          // HOAST360 patch: a DVRInfo keeps its window in `range`; the
++          // unpatched line read dvrWindow.end, which it does not have
++          var dvrInfo = dashMetrics.getCurrentDVRInfo();
++          availabilityEnd = dvrInfo && dvrInfo.range && !isNaN(dvrInfo.range.end) ? dvrInfo.range.end : 0;
+         }
+ 
+         repeatEndTime = timelineConverter.calcMediaTimeFromPresentationTime(availabilityEnd, representation);
+@@ -16657,14 +16709,21 @@ function ManifestUpdater() {
+ 
+       manifest.loadedTime = new Date();
+     } // See DASH-IF IOP v4.3 section 4.6.4 "Transition Phase between Live and On-Demand"
+-    // Stop manifest update, ignore static manifest and signal end of dynamic stream to detect end of stream
++    // Stop the manifest updates and signal the end of the dynamic stream. If enabled, apply the final static manifest so that duration, seekable range and segment information reflect the static MPD.
++    // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
++
+ 
++    var currentManifest = manifestModel.getValue();
+ 
+-    if (manifestModel.getValue() && manifestModel.getValue().type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].DYNAMIC && manifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].STATIC) {
++    if (currentManifest && currentManifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].DYNAMIC && manifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].STATIC) {
+       eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_1__["default"].DYNAMIC_TO_STATIC);
+-      isUpdating = false;
+       isStopped = true;
+-      return;
++
++      if (settings.get().streaming.ignoreFinalStaticManifestOnDynamicToStaticTransition) {
++        // Legacy behavior: ignore the final static manifest
++        isUpdating = false;
++        return;
++      }
+     }
+ 
+     manifestModel.setValue(manifest);
+@@ -16703,8 +16762,18 @@ function ManifestUpdater() {
    function onManifestLoaded(e) {
      if (!e.error) {
        update(e.manifest);
@@ -59,7 +186,32 @@ index 4ecc55a..793e333 100644
      }
    }
  
-@@ -28049,6 +28077,17 @@ function GapController() {
+@@ -22144,6 +22213,10 @@ function StreamProcessor(config) {
+       streamInfo: streamInfo,
+       timelineConverter: timelineConverter,
+       dashConstants: _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_1__["default"],
++      // HOAST360 patch: without it a live SegmentTimeline whose last S
++      // element has a negative @r (DASH-IF IOP 4.3, 4.4.3.4) was
++      // expanded to one segment
++      dashMetrics: dashMetrics,
+       segmentBaseController: config.segmentBaseController,
+       type: type
+     });
+@@ -22943,6 +23016,13 @@ function StreamProcessor(config) {
+   function updateStreamInfo(newStreamInfo) {
+     streamInfo = newStreamInfo;
+ 
++    // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
++    if (streamInfo.manifestInfo.isDynamic !== isDynamic) {
++      isDynamic = streamInfo.manifestInfo.isDynamic;
++      dashHandler.initialize(isDynamic);
++      representationController.setIsDynamic(isDynamic);
++    }
++
+     if (!isBufferingCompleted()) {
+       return bufferController.updateAppendWindow();
+     }
+@@ -28049,6 +28129,17 @@ function GapController() {
      gapHandlerInterval = null;
      lastGapJumpPosition = NaN;
      wallclockTicked = 0;
@@ -77,7 +229,7 @@ index 4ecc55a..793e333 100644
      jumpTimeoutHandler = null;
      trackSwitchByMediaType = {};
    }
-@@ -29122,15 +29161,25 @@ function MediaSourceController() {
+@@ -29122,15 +29213,25 @@ function MediaSourceController() {
      var hasMediaSource = ('MediaSource' in window);
      var hasManagedMediaSource = ('ManagedMediaSource' in window);
  
@@ -108,7 +260,7 @@ index 4ecc55a..793e333 100644
      } else if (hasWebKit) {
        mediaSource = new WebKitMediaSource();
        logger.info("Created WebkitMediaSource");
-@@ -29141,10 +29190,17 @@ function MediaSourceController() {
+@@ -29141,10 +29242,17 @@ function MediaSourceController() {
  
    function attachMediaSource(videoModel) {
      var objectURL = window.URL.createObjectURL(mediaSource);
@@ -127,7 +279,95 @@ index 4ecc55a..793e333 100644
        mediaSource.addEventListener('startstreaming', function () {
          eventBus.trigger(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_3__["default"].MANAGED_MEDIA_SOURCE_START_STREAMING);
        });
-@@ -30453,7 +30509,20 @@ function ScheduleController(config) {
+@@ -29162,7 +29270,8 @@ function MediaSourceController() {
+ 
+   function setDuration(value) {
+     if (!mediaSource || mediaSource.readyState !== 'open') return;
+-    if (value === null && isNaN(value)) return;
++    if (value === null || isNaN(value)) return; // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1): was &&
++
+     if (mediaSource.duration === value) return;
+ 
+     if (value === Infinity && !settings.get().streaming.buffer.mediaSourceDurationInfinity) {
+@@ -29170,6 +29279,14 @@ function MediaSourceController() {
+     }
+ 
+     if (!isBufferUpdating(mediaSource)) {
++      // Setting the duration below the highest presentation timestamp of any buffered coded frames throws an InvalidStateError. Clamp the duration to the highest buffered end time, for instance when applying the final duration after a transition from dynamic to static.
++      // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
++      var highestBufferedEnd = _getHighestBufferedEnd(mediaSource);
++
++      if (highestBufferedEnd > value) {
++        value = highestBufferedEnd;
++      }
++
+       logger.info('Set MediaSource duration:' + value);
+       mediaSource.duration = value;
+     } else {
+@@ -29177,6 +29294,25 @@ function MediaSourceController() {
+     }
+   }
+ 
++  function _getHighestBufferedEnd(source) {
++    var highestBufferedEnd = NaN;
++    var buffers = source.sourceBuffers;
++
++    for (var i = 0; i < buffers.length; i++) {
++      var buffered = buffers[i].buffered;
++
++      if (buffered && buffered.length > 0) {
++        var end = buffered.end(buffered.length - 1);
++
++        if (isNaN(highestBufferedEnd) || end > highestBufferedEnd) {
++          highestBufferedEnd = end;
++        }
++      }
++    }
++
++    return highestBufferedEnd;
++  }
++
+   function setSeekable(start, end) {
+     if (mediaSource && typeof mediaSource.setLiveSeekableRange === 'function' && typeof mediaSource.clearLiveSeekableRange === 'function' && mediaSource.readyState === 'open' && start >= 0 && start < end) {
+       mediaSource.clearLiveSeekableRange();
+@@ -29184,6 +29320,12 @@ function MediaSourceController() {
+     }
+   }
+ 
++  function clearSeekableRange() {
++    if (mediaSource && typeof mediaSource.clearLiveSeekableRange === 'function' && mediaSource.readyState === 'open') {
++      mediaSource.clearLiveSeekableRange();
++    }
++  }
++
+   function signalEndOfStream(source) {
+     if (!source || source.readyState !== 'open') {
+       return;
+@@ -29234,6 +29376,7 @@ function MediaSourceController() {
+ 
+   instance = {
+     attachMediaSource: attachMediaSource,
++    clearSeekableRange: clearSeekableRange,
+     createMediaSource: createMediaSource,
+     detachMediaSource: detachMediaSource,
+     setConfig: setConfig,
+@@ -30138,7 +30281,14 @@ function PlaybackController() {
+ 
+ 
+   function _onStreamsComposed() {
+-    manifestUpdateInProgress = false;
++    manifestUpdateInProgress = false; // Refresh the cached streamInfo so values such as the duration reflect the updated manifest
++    // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
++
++    var activeStreamInfo = streamController ? streamController.getActiveStreamInfo() : null;
++
++    if (activeStreamInfo && streamInfo && activeStreamInfo.id === streamInfo.id) {
++      streamInfo = activeStreamInfo;
++    }
+   }
+ 
+   function _checkEnableLowLatency(mediaInfo) {
+@@ -30453,7 +30603,20 @@ function ScheduleController(config) {
  
    function _shouldScheduleNextRequest() {
      try {
@@ -149,7 +389,86 @@ index 4ecc55a..793e333 100644
          return false;
        }
  
-@@ -32261,7 +32330,17 @@ function StreamController() {
+@@ -30816,7 +30979,7 @@ var DVR_WAITING_OFFSET = 2;
+ function StreamController() {
+   var context = this.context;
+   var eventBus = (0,_core_EventBus__WEBPACK_IMPORTED_MODULE_4__["default"])(context).getInstance();
+-  var instance, logger, capabilities, capabilitiesFilter, manifestUpdater, manifestLoader, manifestModel, adapter, dashMetrics, mediaSourceController, timeSyncController, contentSteeringController, baseURLController, segmentBaseController, uriFragmentModel, abrController, mediaController, eventController, initCache, errHandler, timelineConverter, streams, activeStream, protectionController, textController, protectionData, autoPlay, isStreamSwitchingInProgress, hasMediaError, hasInitialisationError, mediaSource, videoModel, playbackController, serviceDescriptionController, mediaPlayerModel, customParametersModel, isPaused, initialPlayback, initialSteeringRequest, playbackEndedTimerInterval, bufferSinks, preloadingStreams, supportsChangeType, settings, firstLicenseIsFetched, waitForPlaybackStartTimeout, providedStartTime, errorInformation;
++  var instance, logger, capabilities, capabilitiesFilter, manifestUpdater, manifestLoader, manifestModel, adapter, dashMetrics, mediaSourceController, timeSyncController, contentSteeringController, baseURLController, segmentBaseController, uriFragmentModel, abrController, mediaController, eventController, initCache, errHandler, timelineConverter, streams, activeStream, protectionController, textController, protectionData, autoPlay, isStreamSwitchingInProgress, hasMediaError, hasInitialisationError, mediaSource, videoModel, playbackController, serviceDescriptionController, mediaPlayerModel, customParametersModel, isPaused, initialPlayback, initialSteeringRequest, playbackEndedTimerInterval, bufferSinks, preloadingStreams, supportsChangeType, settings, firstLicenseIsFetched, waitForPlaybackStartTimeout, providedStartTime, errorInformation, pendingDynamicToStaticUpdate;
+ 
+   function setup() {
+     logger = (0,_core_Debug__WEBPACK_IMPORTED_MODULE_8__["default"])(context).getInstance().getLogger(instance);
+@@ -30885,6 +31048,7 @@ function StreamController() {
+     eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].MANIFEST_VALIDITY_CHANGED, _onManifestValidityChanged, instance);
+     eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].BUFFER_LEVEL_UPDATED, _onBufferLevelUpdated, instance);
+     eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].QUALITY_CHANGE_REQUESTED, _onQualityChanged, instance);
++    eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].DYNAMIC_TO_STATIC, _onDynamicToStatic, instance);
+ 
+     if (_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED) {
+       eventBus.on(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED, _onKeySessionUpdated, instance);
+@@ -30909,6 +31073,7 @@ function StreamController() {
+     eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].MANIFEST_VALIDITY_CHANGED, _onManifestValidityChanged, instance);
+     eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].BUFFER_LEVEL_UPDATED, _onBufferLevelUpdated, instance);
+     eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].QUALITY_CHANGE_REQUESTED, _onQualityChanged, instance);
++    eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].DYNAMIC_TO_STATIC, _onDynamicToStatic, instance);
+ 
+     if (_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED) {
+       eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED, _onKeySessionUpdated, instance);
+@@ -31026,7 +31191,10 @@ function StreamController() {
+           }
+         });
+       }).then(function () {
+-        eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].STREAMS_COMPOSED); // Additional periods might have been added after an MPD update. Check again if we can start prebuffering.
++        eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].STREAMS_COMPOSED);
++
++        _handlePendingDynamicToStaticUpdate(); // Additional periods might have been added after an MPD update. Check again if we can start prebuffering.
++
+ 
+         _checkIfPrebufferingCanStart();
+       })["catch"](function (e) {
+@@ -31038,6 +31206,41 @@ function StreamController() {
+       reset();
+     }
+   }
++  /**
++   * The stream transitioned from dynamic to static. Once the final static manifest has been applied and the streams have been recomposed, update the MediaSource duration and the seekable range.
++   * HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
++   * @private
++   */
++
++
++  function _onDynamicToStatic() {
++    if (settings.get().streaming.ignoreFinalStaticManifestOnDynamicToStaticTransition) {
++      // Legacy behavior: the final static manifest is not applied, no update required
++      return;
++    }
++
++    pendingDynamicToStaticUpdate = true;
++  }
++  /**
++   * Updates the MediaSource duration and seekable range after the transition from dynamic to static.
++   * @private
++   */
++
++
++  function _handlePendingDynamicToStaticUpdate() {
++    if (!pendingDynamicToStaticUpdate || adapter.getIsDynamic() || !mediaSource) {
++      return;
++    }
++
++    pendingDynamicToStaticUpdate = false;
++
++    _setMediaDuration(); // Recalculate the range using the final static manifest instead of the previous live DVR window.
++
++
++    addDVRMetric(); // With a finite duration the seekable range is derived from the duration, the live seekable range only applies while the duration is Infinity. Clear it so it does not linger.
++
++    mediaSourceController.clearSeekableRange();
++  }
+   /**
+    * Called for each stream when composition is performed. Either a new instance of Stream is created or the existing one is updated.
+    * @param {object} streamInfo
+@@ -32261,7 +32464,17 @@ function StreamController() {
  
    function _handleMediaErrorDecode() {
      logger.warn('A MEDIA_ERR_DECODE occured: Resetting the MediaSource');
@@ -168,7 +487,7 @@ index 4ecc55a..793e333 100644
  
      activeStream.deactivate(false); // Reset MSE
  
-@@ -32270,6 +32349,29 @@ function StreamController() {
+@@ -32270,6 +32483,29 @@ function StreamController() {
      _openMediaSource(time, false, false);
    }
  
@@ -198,7 +517,15 @@ index 4ecc55a..793e333 100644
    function getActiveStreamInfo() {
      return activeStream ? activeStream.getStreamInfo() : null;
    }
-@@ -52826,6 +52928,14 @@ function TextSourceBuffer(config) {
+@@ -32415,6 +32651,7 @@ function StreamController() {
+     isPaused = false;
+     autoPlay = true;
+     playbackEndedTimerInterval = null;
++    pendingDynamicToStaticUpdate = false;
+     firstLicenseIsFetched = false;
+     supportsChangeType = false;
+     preloadingStreams = [];
+@@ -52826,6 +53063,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -213,7 +540,7 @@ index 4ecc55a..793e333 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55092,19 @@ function BoxParser() {
+@@ -54982,6 +55227,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
