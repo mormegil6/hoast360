@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..93df060 100644
+index 4ecc55a..f6b050b 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -3903,6 +3903,9 @@ function Settings() {
@@ -139,7 +139,24 @@ index 4ecc55a..93df060 100644
          }
  
          repeatEndTime = timelineConverter.calcMediaTimeFromPresentationTime(availabilityEnd, representation);
-@@ -16657,14 +16709,21 @@ function ManifestUpdater() {
+@@ -16364,8 +16416,14 @@ function ManifestLoader(config) {
+ 
+ 
+           if (settings && settings.get().streaming.enableManifestDurationMismatchFix && manifest.mediaPresentationDuration && manifest.Period_asArray.length > 1) {
+-            var sumPeriodDurations = manifest.Period_asArray.reduce(function (totalDuration, period) {
+-              return totalDuration + period.duration;
++            // HOAST360 patch: where a Period says where it starts, count from there. Upstream
++            // only adds the durations up, so a gap between two Periods (a sender that lost its
++            // connection and came back) made the sum too short, the correct
++            // mediaPresentationDuration was overwritten with it, no Period ended where the
++            // presentation did, none counted as the last one, and endOfStream() was never
++            // called: the picture stood at the end without an ended event.
++            var sumPeriodDurations = manifest.Period_asArray.reduce(function (end, period) {
++              return (isNaN(period.start) ? end : period.start) + period.duration;
+             }, 0);
+ 
+             if (!isNaN(sumPeriodDurations) && manifest.mediaPresentationDuration > sumPeriodDurations) {
+@@ -16657,14 +16715,21 @@ function ManifestUpdater() {
  
        manifest.loadedTime = new Date();
      } // See DASH-IF IOP v4.3 section 4.6.4 "Transition Phase between Live and On-Demand"
@@ -165,7 +182,7 @@ index 4ecc55a..93df060 100644
      }
  
      manifestModel.setValue(manifest);
-@@ -16703,8 +16762,18 @@ function ManifestUpdater() {
+@@ -16703,8 +16768,18 @@ function ManifestUpdater() {
    function onManifestLoaded(e) {
      if (!e.error) {
        update(e.manifest);
@@ -186,7 +203,7 @@ index 4ecc55a..93df060 100644
      }
    }
  
-@@ -22144,6 +22213,10 @@ function StreamProcessor(config) {
+@@ -22144,6 +22219,10 @@ function StreamProcessor(config) {
        streamInfo: streamInfo,
        timelineConverter: timelineConverter,
        dashConstants: _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_1__["default"],
@@ -197,7 +214,7 @@ index 4ecc55a..93df060 100644
        segmentBaseController: config.segmentBaseController,
        type: type
      });
-@@ -22943,6 +23016,13 @@ function StreamProcessor(config) {
+@@ -22943,6 +23022,13 @@ function StreamProcessor(config) {
    function updateStreamInfo(newStreamInfo) {
      streamInfo = newStreamInfo;
  
@@ -211,7 +228,7 @@ index 4ecc55a..93df060 100644
      if (!isBufferingCompleted()) {
        return bufferController.updateAppendWindow();
      }
-@@ -28049,6 +28129,17 @@ function GapController() {
+@@ -28049,6 +28135,17 @@ function GapController() {
      gapHandlerInterval = null;
      lastGapJumpPosition = NaN;
      wallclockTicked = 0;
@@ -229,7 +246,7 @@ index 4ecc55a..93df060 100644
      jumpTimeoutHandler = null;
      trackSwitchByMediaType = {};
    }
-@@ -29122,15 +29213,25 @@ function MediaSourceController() {
+@@ -29122,15 +29219,25 @@ function MediaSourceController() {
      var hasMediaSource = ('MediaSource' in window);
      var hasManagedMediaSource = ('ManagedMediaSource' in window);
  
@@ -260,7 +277,7 @@ index 4ecc55a..93df060 100644
      } else if (hasWebKit) {
        mediaSource = new WebKitMediaSource();
        logger.info("Created WebkitMediaSource");
-@@ -29141,10 +29242,17 @@ function MediaSourceController() {
+@@ -29141,10 +29248,17 @@ function MediaSourceController() {
  
    function attachMediaSource(videoModel) {
      var objectURL = window.URL.createObjectURL(mediaSource);
@@ -279,7 +296,7 @@ index 4ecc55a..93df060 100644
        mediaSource.addEventListener('startstreaming', function () {
          eventBus.trigger(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_3__["default"].MANAGED_MEDIA_SOURCE_START_STREAMING);
        });
-@@ -29162,7 +29270,8 @@ function MediaSourceController() {
+@@ -29162,7 +29276,8 @@ function MediaSourceController() {
  
    function setDuration(value) {
      if (!mediaSource || mediaSource.readyState !== 'open') return;
@@ -289,7 +306,7 @@ index 4ecc55a..93df060 100644
      if (mediaSource.duration === value) return;
  
      if (value === Infinity && !settings.get().streaming.buffer.mediaSourceDurationInfinity) {
-@@ -29170,6 +29279,14 @@ function MediaSourceController() {
+@@ -29170,6 +29285,14 @@ function MediaSourceController() {
      }
  
      if (!isBufferUpdating(mediaSource)) {
@@ -304,7 +321,7 @@ index 4ecc55a..93df060 100644
        logger.info('Set MediaSource duration:' + value);
        mediaSource.duration = value;
      } else {
-@@ -29177,6 +29294,25 @@ function MediaSourceController() {
+@@ -29177,6 +29300,25 @@ function MediaSourceController() {
      }
    }
  
@@ -330,7 +347,7 @@ index 4ecc55a..93df060 100644
    function setSeekable(start, end) {
      if (mediaSource && typeof mediaSource.setLiveSeekableRange === 'function' && typeof mediaSource.clearLiveSeekableRange === 'function' && mediaSource.readyState === 'open' && start >= 0 && start < end) {
        mediaSource.clearLiveSeekableRange();
-@@ -29184,6 +29320,12 @@ function MediaSourceController() {
+@@ -29184,6 +29326,12 @@ function MediaSourceController() {
      }
    }
  
@@ -343,7 +360,7 @@ index 4ecc55a..93df060 100644
    function signalEndOfStream(source) {
      if (!source || source.readyState !== 'open') {
        return;
-@@ -29234,6 +29376,7 @@ function MediaSourceController() {
+@@ -29234,6 +29382,7 @@ function MediaSourceController() {
  
    instance = {
      attachMediaSource: attachMediaSource,
@@ -351,7 +368,24 @@ index 4ecc55a..93df060 100644
      createMediaSource: createMediaSource,
      detachMediaSource: detachMediaSource,
      setConfig: setConfig,
-@@ -30138,7 +30281,14 @@ function PlaybackController() {
+@@ -29390,6 +29539,16 @@ function PlaybackController() {
+       playOnceInitialized = false;
+       play();
+     }
++
++    // HOAST360 patch: the element fires "play" only when it leaves the paused state.
++    // A play() made on the element before the listeners above were attached (straight
++    // after attachSource(), or by the controls while the manifest loads) had nobody
++    // listening, and the play() just above fires nothing on an element that already
++    // plays. PLAYBACK_STARTED never came, the ManifestUpdater stayed paused and a
++    // live manifest was read once: the picture stopped at the end of what it listed.
++    if (videoModel.isPaused() === false) {
++      _onPlaybackStart();
++    }
+   }
+   /**
+    * Returns stalled state
+@@ -30138,7 +30297,14 @@ function PlaybackController() {
  
  
    function _onStreamsComposed() {
@@ -367,7 +401,7 @@ index 4ecc55a..93df060 100644
    }
  
    function _checkEnableLowLatency(mediaInfo) {
-@@ -30453,7 +30603,20 @@ function ScheduleController(config) {
+@@ -30453,7 +30619,20 @@ function ScheduleController(config) {
  
    function _shouldScheduleNextRequest() {
      try {
@@ -389,7 +423,7 @@ index 4ecc55a..93df060 100644
          return false;
        }
  
-@@ -30816,7 +30979,7 @@ var DVR_WAITING_OFFSET = 2;
+@@ -30816,7 +30995,7 @@ var DVR_WAITING_OFFSET = 2;
  function StreamController() {
    var context = this.context;
    var eventBus = (0,_core_EventBus__WEBPACK_IMPORTED_MODULE_4__["default"])(context).getInstance();
@@ -398,7 +432,7 @@ index 4ecc55a..93df060 100644
  
    function setup() {
      logger = (0,_core_Debug__WEBPACK_IMPORTED_MODULE_8__["default"])(context).getInstance().getLogger(instance);
-@@ -30885,6 +31048,7 @@ function StreamController() {
+@@ -30885,6 +31064,7 @@ function StreamController() {
      eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].MANIFEST_VALIDITY_CHANGED, _onManifestValidityChanged, instance);
      eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].BUFFER_LEVEL_UPDATED, _onBufferLevelUpdated, instance);
      eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].QUALITY_CHANGE_REQUESTED, _onQualityChanged, instance);
@@ -406,7 +440,7 @@ index 4ecc55a..93df060 100644
  
      if (_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED) {
        eventBus.on(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED, _onKeySessionUpdated, instance);
-@@ -30909,6 +31073,7 @@ function StreamController() {
+@@ -30909,6 +31089,7 @@ function StreamController() {
      eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].MANIFEST_VALIDITY_CHANGED, _onManifestValidityChanged, instance);
      eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].BUFFER_LEVEL_UPDATED, _onBufferLevelUpdated, instance);
      eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].QUALITY_CHANGE_REQUESTED, _onQualityChanged, instance);
@@ -414,7 +448,7 @@ index 4ecc55a..93df060 100644
  
      if (_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED) {
        eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED, _onKeySessionUpdated, instance);
-@@ -31026,7 +31191,10 @@ function StreamController() {
+@@ -31026,7 +31207,10 @@ function StreamController() {
            }
          });
        }).then(function () {
@@ -426,7 +460,7 @@ index 4ecc55a..93df060 100644
  
          _checkIfPrebufferingCanStart();
        })["catch"](function (e) {
-@@ -31038,6 +31206,41 @@ function StreamController() {
+@@ -31038,6 +31222,41 @@ function StreamController() {
        reset();
      }
    }
@@ -468,7 +502,7 @@ index 4ecc55a..93df060 100644
    /**
     * Called for each stream when composition is performed. Either a new instance of Stream is created or the existing one is updated.
     * @param {object} streamInfo
-@@ -32261,7 +32464,17 @@ function StreamController() {
+@@ -32261,7 +32480,17 @@ function StreamController() {
  
    function _handleMediaErrorDecode() {
      logger.warn('A MEDIA_ERR_DECODE occured: Resetting the MediaSource');
@@ -487,7 +521,7 @@ index 4ecc55a..93df060 100644
  
      activeStream.deactivate(false); // Reset MSE
  
-@@ -32270,6 +32483,29 @@ function StreamController() {
+@@ -32270,6 +32499,29 @@ function StreamController() {
      _openMediaSource(time, false, false);
    }
  
@@ -517,7 +551,7 @@ index 4ecc55a..93df060 100644
    function getActiveStreamInfo() {
      return activeStream ? activeStream.getStreamInfo() : null;
    }
-@@ -32415,6 +32651,7 @@ function StreamController() {
+@@ -32415,6 +32667,7 @@ function StreamController() {
      isPaused = false;
      autoPlay = true;
      playbackEndedTimerInterval = null;
@@ -525,7 +559,7 @@ index 4ecc55a..93df060 100644
      firstLicenseIsFetched = false;
      supportsChangeType = false;
      preloadingStreams = [];
-@@ -52826,6 +53063,14 @@ function TextSourceBuffer(config) {
+@@ -52826,6 +53079,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -540,7 +574,7 @@ index 4ecc55a..93df060 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55227,19 @@ function BoxParser() {
+@@ -54982,6 +55243,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
