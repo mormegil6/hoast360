@@ -24,6 +24,7 @@
 
 import * as dashjs from 'dashjs';
 import { WasmOpusBackend } from './dependencies/WasmOpusBackend.js';
+import { dvrStartDelta } from './dependencies/DvrWindow.js';
 import videojs from 'video.js';
 import 'videojs-contrib-dash'
 import 'videojs-http-source-selector';
@@ -50,7 +51,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf77';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf80';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -297,11 +298,28 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
     }
 
     attachManifestRetry(mediaPlayer);
+    announceEnd(mediaPlayer);
 
     var h = player.__hoast360;
     if (h && h._useSegmentFeed) h._attachSegmentFeed(mediaPlayer);
     attachDvrSeekClamp(player);
 });
+
+// THE END, AS DASH.JS SEES IT. The element's ended event is not all of it: dash.js
+// checks every 200 ms whether the end of the presentation is reached, and when it
+// gets there first it stops the element itself (it pauses it and seeks it to the
+// end), after which the browser fires no ended event. That happens when the check
+// falls into the last few milliseconds, which a manifest ending a little before
+// the media has by nature (seen in Safari and Chrome, 2026-12-25). dash.js
+// announces both kinds of end with its own playbackEnded event, passed on here as
+// a 'hoast360ended' event on the document, for a page that follows shows.
+function announceEnd(mediaPlayer) {
+    if (!mediaPlayer.on || mediaPlayer.__hoastAnnounceEnd) return;
+    mediaPlayer.__hoastAnnounceEnd = true;
+    mediaPlayer.on('playbackEnded', function (e) {
+        if (e && e.isLast) document.dispatchEvent(new CustomEvent('hoast360ended'));
+    });
+}
 
 // KEEP A LIVE STREAM'S MANIFEST REFRESHING AFTER A FAILED REFRESH. When a live
 // manifest refresh fails, dash.js reports it as an 'error' event and stops
@@ -472,10 +490,16 @@ videojs.use('*', function (player) {
 // the inlined dash.js 4.2 build returned nothing for audio, so the clamp saw
 // only the video start and bumped a doomed seek to a different doomed time
 // (t=5 -> t=80.79, still ~90 s inside the dead zone, still readyState 1).
-// The manifest is ground truth: both <SegmentTimeline> starts share one media
-// timeline origin in ffmpeg's live MPD, so (audioStart - videoStart) is the
+// The manifest is ground truth: inside one Period both <SegmentTimeline> starts
+// share one media timeline origin, so (audioStart - videoStart) is the
 // dead-zone width, offset-free, and element seekable.start() is video-derived
-// (that asymmetry IS the bug), so safe = seekable.start + delta + margin.
+// (that asymmetry IS the bug), so safe = seekable.start + delta + margin. The
+// reading is dvrStartDelta (dependencies/DvrWindow.js), which takes the first
+// Period only.
+//
+// Under PACKAGER=gpac the trap itself does not exist: GPAC's window is a length
+// of time, the same for every track, and the sound started later than the
+// picture in 9 of 1240 saved live manifests, by one segment (2026-12-25).
 //
 // The fetch is same-origin, ~2 KB, cached for 3 s, and asynchronous: the first
 // application uses the cached delta, the refreshed one re-applies. A second
@@ -489,25 +513,6 @@ function attachDvrSeekClamp(player) {
     var MARGIN_S = 4;            // two audio segments: clear of the pruning edge
     var cachedDelta = null;      // audioStart - videoStart, seconds; null = unknown
     var lastFetch = 0;
-
-    function parseDelta(mpd) {
-        if (!/type="dynamic"/.test(mpd)) return null;      // live manifests only
-        var starts = {};
-        mpd.split(/(?=<AdaptationSet)/).forEach(function (blk) {
-            var mime = /mimeType="(audio|video)/.exec(blk);
-            var ts = /timescale="(\d+)"/.exec(blk);
-            var s = /<S t="(\d+)"/.exec(blk);              // first S carries the window start
-            if (!mime || !ts || !s) return;
-            var t0 = parseInt(s[1], 10) / parseInt(ts[1], 10);
-            // Two audio AdaptationSets since the keep-alive track, and the
-            // engines do not select the same one (WebKit takes the AAC set,
-            // Chromium the Opus set). Clamp to the LATER start, which is inside
-            // both DVR windows; last-one-parsed would depend on muxer order.
-            if (!(mime[1] in starts) || t0 > starts[mime[1]]) starts[mime[1]] = t0;
-        });
-        if (!('audio' in starts) || !('video' in starts)) return null;
-        return starts.audio - starts.video;
-    }
 
     function applyClamp() {
         try {
@@ -527,7 +532,7 @@ function attachDvrSeekClamp(player) {
         try {
             fetch(player.currentSrc(), { cache: 'no-store' })
                 .then(function (r) { return r.text(); })
-                .then(function (x) { cachedDelta = parseDelta(x); applyClamp(); })
+                .then(function (x) { cachedDelta = dvrStartDelta(x); applyClamp(); })
                 .catch(function () { /* keep the previous delta */ });
         } catch (e) { /* no fetch, no clamp - never break the seek */ }
     });
@@ -832,8 +837,6 @@ export class HOAST360 {
         this.videoPlayer.on('loadstart', function () {
             if (!scope._playbackStarted || scope._userPaused) return;
             if (!scope.videoPlayer.paused()) return;
-            // our own attach (_playAfterAttach) plays once dash.js is ready
-            if (scope._attachPlayPending) return;
             console.warn('HOAST360: source reattached while playing (decode-error '
                 + 'recovery); resuming');
             const p = scope.videoPlayer.play();
@@ -1082,33 +1085,20 @@ export class HOAST360 {
         // most often the visible half of a GPU-process relaunch, after which
         // the tab's audio category is silently wedged; re-arm it here too.
         this._rearmAudioSession();
-        this._playAfterAttach(mp);
+        this._playAfterAttach();
         return true;
     }
 
-    // PLAY ONLY ONCE DASH.JS CAN SEE IT. dash.js arms the refresh of a live
-    // manifest on the element's play event (ManifestUpdater, on
-    // PLAYBACK_STARTED; an attach resets it to paused), and after
-    // attachSource it listens for that event only once the new stream is
-    // initialized. A play() straight after the attach comes before that and
-    // is missed, so the manifest is never read again: the picture plays what
-    // the first manifest listed and stops 30 to 40 s later, until the stall
-    // watchdog reloads the page (measured 2026-12-21 in Chrome on both
-    // in-place paths: 8 manifest requests in the 16 s before the attach, none
-    // in the 16 s after). So the play() waits for STREAM_INITIALIZED.
-    _playAfterAttach(mp) {
-        const scope = this;
-        const vp = this.videoPlayer;
-        const ev = (dashjs.MediaPlayer.events && dashjs.MediaPlayer.events.STREAM_INITIALIZED)
-            || 'streamInitialized';
-        this._attachPlayPending = true;
-        const go = function () {
-            try { mp.off(ev, go); } catch (e) { /* reset meanwhile */ }
-            scope._attachPlayPending = false;
-            const pr = vp.play();
-            if (pr && pr.catch) pr.catch(function () { /* gesture-gated; the viewer's next tap resumes */ });
-        };
-        mp.on(ev, go);
+    // PLAY AFTER AN ATTACH. attachSource() leaves the element paused (its
+    // load() does that), and the viewer was watching, so play again at once.
+    // dash.js used to miss a play() made before the new stream was
+    // initialized: it was not listening to the element yet, never learned
+    // that it played, and read a live manifest only once, so the picture
+    // stopped 30 to 40 s later (measured 2026-12-21). That is fixed in our
+    // dash.js patch (PlaybackController, 2026-12-25), so nothing waits here.
+    _playAfterAttach() {
+        const pr = this.videoPlayer.play();
+        if (pr && pr.catch) pr.catch(function () { /* gesture-gated; the viewer's next tap resumes */ });
     }
 
     // A LIVE SHOW WAITING FOR ITS SENDER. The page holds the stall watchdog
@@ -1149,7 +1139,7 @@ export class HOAST360 {
             const f = this.audioFeed;
             if (f && typeof f.reanchor === 'function') f.reanchor();
         } catch (e) { /* the feed keeps its own watchers */ }
-        this._playAfterAttach(mp);
+        this._playAfterAttach();
         return true;
     }
 
