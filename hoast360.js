@@ -51,7 +51,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf80';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf81';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -519,7 +519,12 @@ function attachDvrSeekClamp(player) {
             if (cachedDelta === null || cachedDelta <= 0) return;   // audio covers video: nothing to guard
             if (!el.seekable.length) return;
             var safe = el.seekable.start(0) + cachedDelta + MARGIN_S;
-            if (el.currentTime < safe && isFinite(safe)) el.currentTime = safe;
+            // A target past the seekable end cannot be reached: the element
+            // moves such a seek back to the end, that fires 'seeking' again,
+            // and the clamp would repeat it without end (seen 2026-12-26 with
+            // the old multi-Period reading: 1525.88 -> 1596.63 over and over).
+            if (!(safe < el.seekable.end(el.seekable.length - 1))) return;
+            if (el.currentTime < safe) el.currentTime = safe;
         } catch (e) { /* a failed clamp must never break a working seek */ }
     }
 
