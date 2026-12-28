@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..45f7bd8 100644
+index 4ecc55a..0a06343 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -3903,6 +3903,9 @@ function Settings() {
@@ -163,11 +163,11 @@ index 4ecc55a..45f7bd8 100644
 -    // Stop manifest update, ignore static manifest and signal end of dynamic stream to detect end of stream
 +    // Stop the manifest updates and signal the end of the dynamic stream. If enabled, apply the final static manifest so that duration, seekable range and segment information reflect the static MPD.
 +    // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
-+
  
-+    var currentManifest = manifestModel.getValue();
  
 -    if (manifestModel.getValue() && manifestModel.getValue().type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].DYNAMIC && manifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].STATIC) {
++    var currentManifest = manifestModel.getValue();
++
 +    if (currentManifest && currentManifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].DYNAMIC && manifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].STATIC) {
        eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_1__["default"].DYNAMIC_TO_STATIC);
 -      isUpdating = false;
@@ -516,7 +516,31 @@ index 4ecc55a..45f7bd8 100644
    /**
     * Called for each stream when composition is performed. Either a new instance of Stream is created or the existing one is updated.
     * @param {object} streamInfo
-@@ -31265,6 +31491,8 @@ function StreamController() {
+@@ -31178,11 +31404,14 @@ function StreamController() {
+    * @param {object} stream
+    * @param {object} previousStream
+    * @param {number} seekTime
++   * @param {boolean} allowKeepBuffers - false if the SourceBuffers of the previous stream must not be reused (HOAST360 patch, see _handleMediaErrorDecode)
+    * @private
+    */
+ 
+ 
+   function _switchStream(stream, previousStream, seekTime) {
++    var allowKeepBuffers = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : true;
++
+     try {
+       if (isStreamSwitchingInProgress || !stream || previousStream === stream && stream.getIsActive()) {
+         return;
+@@ -31197,7 +31426,7 @@ function StreamController() {
+       activeStream = stream;
+ 
+       if (previousStream) {
+-        keepBuffers = _canSourceBuffersBeReused(stream, previousStream);
++        keepBuffers = allowKeepBuffers && _canSourceBuffersBeReused(stream, previousStream);
+         previousStream.deactivate(keepBuffers);
+       } // Determine seek time when switching to new period
+       // - seek at given seek time
+@@ -31265,6 +31494,8 @@ function StreamController() {
        mediaSource.addEventListener('sourceopen', _onMediaSourceOpen, false);
        mediaSource.addEventListener('webkitsourceopen', _onMediaSourceOpen, false);
        sourceUrl = mediaSourceController.attachMediaSource(videoModel);
@@ -525,7 +549,7 @@ index 4ecc55a..45f7bd8 100644
        logger.debug('MediaSource attached to element.  Waiting on open...');
      }
  
-@@ -32261,7 +32489,17 @@ function StreamController() {
+@@ -32261,7 +32492,33 @@ function StreamController() {
  
    function _handleMediaErrorDecode() {
      logger.warn('A MEDIA_ERR_DECODE occured: Resetting the MediaSource');
@@ -537,17 +561,41 @@ index 4ecc55a..45f7bd8 100644
 +    // past the new window: the element moved itself to the end of its seekable
 +    // range while the StreamProcessors requested segments at the old time, and
 +    // the picture stood at readyState 1 until the page rejoined the show 22 s
-+    // later (measured 2026-12-22). The rule is updateCurrentTime's for a stalled
-+    // picture. Written for dash.js upstream as well (StreamController
-+    // _getResumeTimeInsideDvrWindow); drop this hunk once a release carries it.
-+    var time = _getResumeTimeInsideDvrWindow(playbackController.getTime()); // Deactivate the current stream.
++    // later (measured 2026-12-22). This is dash.js pull request #5348, fix for
++    // issue #5347; drop these hunks once a release carries it.
++    var playbackTime = playbackController.getTime();
++
++    var time = _getResumeTimeInsideDvrWindow(playbackTime); // Preloaded periods have their segments in the MediaSource that failed. If they stayed marked as preloaded, they would not be loaded again and playback would stand still at the start of the next period.
++
++
++    _deactivateAllPreloadingStreams(); // A resume time that was moved into the DVR window can lie in another period than the playback time. Only the stream of that period can request its segments.
++
++
++    var targetStream = time !== playbackTime ? getStreamForTime(time) : null;
++
++    if (targetStream && targetStream !== activeStream && !isStreamSwitchingInProgress) {
++      logger.warn("MediaSource has been resetted. Resuming playback from time ".concat(time, " in stream ").concat(targetStream.getId()));
++
++      _switchStream(targetStream, activeStream, time, false);
++
++      return;
++    } // Deactivate the current stream.
++
  
      activeStream.deactivate(false); // Reset MSE
  
-@@ -32270,6 +32508,29 @@ function StreamController() {
+@@ -32269,6 +32526,29 @@ function StreamController() {
+ 
      _openMediaSource(time, false, false);
    }
- 
++  /**
++   * The time to resume at after a MEDIA_ERR_DECODE. A dynamic stream's playback time outside the DVR window is replaced by the time at which such a stream is joined: the end of the window minus the original live delay. In a window not longer than that delay it stays a little after the start of the window: the element reports the start of its live seekable range as its position without having seeked there, so a seek to exactly that time is not carried out by VideoModel.setCurrentTime(). The current live delay does not serve here, since play() after a pause sets it to the latency of the paused position.
++   * @param {number} time
++   * @return {number}
++   * @private
++   */
++
++
 +  function _getResumeTimeInsideDvrWindow(time) {
 +    if (isNaN(time) || !adapter.getIsDynamic()) {
 +      return time;
@@ -556,25 +604,17 @@ index 4ecc55a..45f7bd8 100644
 +    var dvrInfo = dashMetrics.getCurrentDVRInfo();
 +    var range = dvrInfo ? dvrInfo.range : null;
 +
-+    if (!range || isNaN(range.start) || isNaN(range.end)) {
++    if (!range || isNaN(range.start) || isNaN(range.end) || time >= range.start && time <= range.end) {
 +      return time;
 +    }
 +
-+    if (time > range.end) {
-+      return Math.max(range.end - playbackController.getLiveDelay(), range.start);
-+    }
-+
-+    if (time < range.start) {
-+      return range.start;
-+    }
-+
-+    return time;
++    var startOffset = Math.min(0.1, (range.end - range.start) / 2);
++    return Math.max(range.end - playbackController.getOriginalLiveDelay(), range.start + startOffset);
 +  }
-+
+ 
    function getActiveStreamInfo() {
      return activeStream ? activeStream.getStreamInfo() : null;
-   }
-@@ -32415,6 +32676,7 @@ function StreamController() {
+@@ -32415,6 +32695,7 @@ function StreamController() {
      isPaused = false;
      autoPlay = true;
      playbackEndedTimerInterval = null;
@@ -582,7 +622,7 @@ index 4ecc55a..45f7bd8 100644
      firstLicenseIsFetched = false;
      supportsChangeType = false;
      preloadingStreams = [];
-@@ -52826,6 +53088,14 @@ function TextSourceBuffer(config) {
+@@ -52826,6 +53107,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -597,7 +637,7 @@ index 4ecc55a..45f7bd8 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55252,19 @@ function BoxParser() {
+@@ -54982,6 +55271,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
