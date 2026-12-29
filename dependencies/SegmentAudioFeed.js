@@ -1121,6 +1121,9 @@ export default class SegmentAudioFeed {
         try { this.feedBus.disconnect(); } catch (e) { /* already detached */ }
         this.segs.forEach(function (sg) { if (sg.refetchTimer) clearTimeout(sg.refetchTimer); });
         this.segs.clear(); this.ring = []; this.inits.clear(); this._decoding = 0;
+        // the backend was made for this feed, and its worker with the libopus
+        // memory lives until it is told to go
+        if (this.decodeBackend) this.decodeBackend.destroy();
         if (this._sfRetry) { clearTimeout(this._sfRetry); this._sfRetry = null; }
     }
 

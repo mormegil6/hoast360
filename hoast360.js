@@ -51,7 +51,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf84';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf85';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -760,6 +760,13 @@ export class HOAST360 {
             // unconditional close made this.context permanently 'closed' for
             // the rest of that page's life, with no reload and no way back.
             if (e.persisted) return;
+            // The feed holds the decoded sound and the decoder's worker. Safari
+            // keeps part of an unloaded page's memory for as long as the tab
+            // lives: about 75 MB per reload of a playing page, and about 33 MB
+            // once the feed is destroyed here (memory footprint in Safari 27.3
+            // on macOS, 2026-12-29).
+            try { if (scope.audioFeed) scope.audioFeed.destroy(); }
+            catch (e2) { /* going away regardless */ }
             try { if (scope.context && scope.context.state !== 'closed') scope.context.close(); }
             catch (e2) { /* already gone */ }
         });
