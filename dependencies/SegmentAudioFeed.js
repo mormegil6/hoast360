@@ -3898,25 +3898,6 @@ export default class SegmentAudioFeed {
                 // cold chunk (tests/player-audio, never-arrives).
                 let into = this.nextT - next.t;
                 if (into < 0.5 / this.ctx.sampleRate) into = 0;
-                if (into >= next.dur) {
-                    // THE ADVANCE MUST ADVANCE. This steps over a chunk the
-                    // junction has already passed, which is a real case worth
-                    // keeping. But a chunk SHORTER than the 30 ms join
-                    // tolerance still matches after being consumed, and then
-                    // next.t + next.dur is exactly where nextT already is: the
-                    // assignment is a no-op, nextCtx and now are untouched, and
-                    // the loop cannot terminate. Shaka ends these clips with a
-                    // 7 ms audio segment (t=120.001 d=0.007 in the shipped
-                    // manifests), the only chunk short enough to do it, and an
-                    // iPhone Xs wedged its main thread there at the same second
-                    // of every run. Nothing threw, so there was no error to
-                    // find; the tab was simply killed as unresponsive while
-                    // already-scheduled audio and video played on.
-                    const advanced = next.t + next.dur;
-                    if (!(advanced > this.nextT)) break;   // nothing further to place this pass
-                    this.nextT = advanced;
-                    continue;
-                }
                 this._startNode(next, into, this.nextCtx, into > 0 || this._forceFade);
                 this._forceFade = false;
                 this._finePlaced = true;
@@ -4108,15 +4089,26 @@ export default class SegmentAudioFeed {
         return !!(sg && sg.decodes);
     }
 
-    // Matches a chunk whose START is within the join tolerance of the junction.
-    // The caller relies on this still matching when the junction has drifted
-    // PAST the chunk, so it can step over it; see the progress guard there.
+    // The chunk to place at the junction: the first one that starts within
+    // the join tolerance of it and still has sound after it. A chunk shorter
+    // than the tolerance is within it even once it has been placed whole, and
+    // clips end in one (Shaka's last audio segment is 7 ms, ffmpeg's 6.5 ms).
+    // Matched again, it was placed again and again at zero length, each node
+    // ending at once and running the pump for the next: about 1000 nodes a
+    // second for the last 12 s of a 44 s clip, until the audio thread fell
+    // behind and the sound came 0.2 s late (measured on an iPhone Xs and in
+    // Chrome, 2026-12-30). Whether a clip did it hung on how its last
+    // start plus its length rounded, so the comparison allows half a sample.
+    // Every chunk returned here moves the junction on by at least that much,
+    // which is what ends the scheduler's loop. It has wedged the page before
+    // (an iPhone Xs, 7 ms segment at 120.001 s).
     _decodedNear(mediaT) {
         let found = /** @type {DecodedBuf|null} */ (null);
-        const pe = this.playEpoch;
+        const pe = this.playEpoch, from = mediaT + 0.5 / this.ctx.sampleRate;
         this.segs.forEach(function (sg) {
             const rec = sg.buf;
-            if (rec && sg.epoch === pe && Math.abs(rec.t - mediaT) <= JOIN_TOL_S) found = rec;
+            if (!rec || sg.epoch !== pe || Math.abs(rec.t - mediaT) > JOIN_TOL_S || rec.t + rec.dur <= from) return;
+            if (!found || rec.t <= found.t) found = rec;
         });
         return found;
     }
