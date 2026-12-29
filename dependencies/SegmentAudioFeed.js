@@ -1410,16 +1410,17 @@ export default class SegmentAudioFeed {
                 // keep-alive happens to be appended last - nothing here controls
                 // muxer order. Select by CODEC instead: this feed decodes through
                 // libopus, so "is it Opus" is exactly the question that decides
-                // whether the bytes are playable at all. Channel count only breaks
-                // ties between Opus sets, so it stays correct at 4 (1OA), 16 (3OA)
-                // and 25 (4OA) rather than hardcoding one order.
+                // whether the bytes are playable at all. Between Opus sets
+                // (WebM, where the keep-alive is Opus too) the higher bitrate is
+                // the programme. AudioChannelConfiguration cannot tell them apart:
+                // its value is a loudspeaker layout code, and ambisonics has none.
                 let a = null;
                 audioSets.forEach(function (as) {
                     if (codecOf(as).indexOf('opus') < 0) return;
-                    if (!a || chOf(as) > chOf(a)) a = as;
+                    if (!a || rateOf(as) > rateOf(a)) a = as;
                 });
-                if (!a) audioSets.forEach(function (as) {   // no Opus set: widest audio set
-                    if (!a || chOf(as) > chOf(a)) a = as;
+                if (!a) audioSets.forEach(function (as) {   // no Opus set: highest bitrate
+                    if (!a || rateOf(as) > rateOf(a)) a = as;
                 });
                 return { a: a, v: v, n: audioSets.length };
             };
@@ -1427,10 +1428,12 @@ export default class SegmentAudioFeed {
                 const rep = as.querySelector('Representation');
                 return (((rep && rep.getAttribute('codecs')) || as.getAttribute('codecs') || '')).toLowerCase();
             };
-            const chOf = function (as) {
-                const acc = as.querySelector('AudioChannelConfiguration');
-                const n = acc ? parseInt(acc.getAttribute('value') || '', 10) : NaN;
-                return isFinite(n) ? n : -1;
+            const rateOf = function (as) {
+                let n = -1;
+                as.querySelectorAll('Representation').forEach(function (rep) {
+                    n = Math.max(n, parseInt(rep.getAttribute('bandwidth') || '', 10) || -1);
+                });
+                return n;
             };
             // NOW, in presentation seconds, where a live timeline whose last S
             // element has a negative @r ends for this read: the segments that
@@ -1550,7 +1553,7 @@ export default class SegmentAudioFeed {
             const newestPart = parts[parts.length - 1];
             if (audioSetsSeen > 1)
                 console.log('SegmentAudioFeed: ' + audioSetsSeen + ' audio sets, chose codecs="'
-                    + codecOf(newestPart.sets.a) + '" ' + chOf(newestPart.sets.a) + 'ch');
+                    + codecOf(newestPart.sets.a) + '" ' + Math.round(rateOf(newestPart.sets.a) / 1000) + ' kbit/s');
             const A = parts[0].A, V = newestPart.V;
             self._sfFails = 0;
             const prevSf = self._sf;
