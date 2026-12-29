@@ -25,6 +25,7 @@
 import * as dashjs from 'dashjs';
 import { WasmOpusBackend } from './dependencies/WasmOpusBackend.js';
 import { dvrStartDelta } from './dependencies/DvrWindow.js';
+import { truePeak } from './dependencies/TruePeak.js';
 import videojs from 'video.js';
 import 'videojs-contrib-dash'
 import 'videojs-http-source-selector';
@@ -51,7 +52,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf87';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf88';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -2356,19 +2357,16 @@ export class HOAST360 {
         return this._limiterOn ? LIMITER_SET.transparentDb : 0;
     }
 
-    // The loudest sample of the decoder's output over the last 0.68 s, in
-    // dBFS, both ears, before the loudness gain and the volume; null before
-    // the audio graph exists, -Infinity in silence. A page that wants every
-    // sample reads it at least every 0.68 s.
+    // The true peak of the decoder's output over the last 0.68 s, in dBTP
+    // (TruePeak.js), both ears, before the loudness gain and the volume; null
+    // before the audio graph exists, -Infinity in silence. A page that wants
+    // to miss nothing reads it at least every 0.68 s.
     readOutputPeak() {
         if (!this._peakTaps) return null;
         let m = 0;
         for (const a of this._peakTaps) {
             a.getFloatTimeDomainData(this._peakBuf);
-            for (let i = 0; i < this._peakBuf.length; i++) {
-                const x = Math.abs(this._peakBuf[i]);
-                if (x > m) m = x;
-            }
+            m = truePeak(this._peakBuf, m);
         }
         return m > 0 ? 20 * Math.log10(m) : -Infinity;
     }
