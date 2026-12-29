@@ -2,7 +2,7 @@
 // dvrStartDelta: how much later the sound starts than the picture at the start of a live manifest's window.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dvrStartDelta } from '../dependencies/DvrWindow.js';
+import { dvrStartDelta, firstPlayIsLate, FIRST_PLAY_SLACK_S } from '../dependencies/DvrWindow.js';
 
 const set = (mime, timescale, t, pto) => `<AdaptationSet mimeType="${mime}/mp4"><SegmentTemplate timescale="${timescale}"` +
     (pto === undefined ? '' : ` presentationTimeOffset="${pto}"`) + '><SegmentTimeline>' +
@@ -41,4 +41,25 @@ test('no answer for a static manifest, one without Periods, or no manifest', () 
     assert.equal(dvrStartDelta(mpd('static', [set('video', 90000, 0), set('audio', 48000, 48000 * 4)])), null);
     assert.equal(dvrStartDelta('<MPD type="dynamic"></MPD>'), null);
     assert.equal(dvrStartDelta(undefined), null);
+});
+
+test('first Play: a page that waited is late, one that did not is left alone', () => {
+    const w = { start: 0, end: 120 };
+    assert.equal(firstPlayIsLate(w, 30, 90), false);
+    assert.equal(firstPlayIsLate(w, 30, 90 - FIRST_PLAY_SLACK_S), false);
+    assert.equal(firstPlayIsLate(w, 30, 80), true);
+});
+
+test('first Play: a show younger than the live delay starts at its beginning', () => {
+    assert.equal(firstPlayIsLate({ start: 0, end: 12 }, 30, 0), false);
+    // the window has moved on past the position
+    assert.equal(firstPlayIsLate({ start: 100, end: 120 }, 30, 50), true);
+});
+
+test('first Play: never moves a page back, nor without a window or a delay', () => {
+    assert.equal(firstPlayIsLate({ start: 0, end: 120 }, 30, 110), false);
+    assert.equal(firstPlayIsLate(null, 30, 10), false);
+    assert.equal(firstPlayIsLate({ start: 0, end: NaN }, 30, 10), false);
+    assert.equal(firstPlayIsLate({ start: 0, end: 120 }, NaN, 10), false);
+    assert.equal(firstPlayIsLate({ start: 0, end: 120 }, 30, NaN), false);
 });

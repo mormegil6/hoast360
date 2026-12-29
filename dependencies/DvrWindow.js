@@ -35,3 +35,21 @@ export function dvrStartDelta(mpd) {
     if (!('audio' in starts) || !('video' in starts)) return null;
     return starts.audio - starts.video;
 }
+
+// The first Play on a live page: is the page further behind live than it should
+// be? dash.js places a live page when the manifest loads and does not move it
+// while it is paused, so a viewer who reads the page for N seconds before
+// pressing Play would stay N seconds further behind for the whole visit. dash.js
+// corrects only what is over its liveCatchup.maxDrift, 12 s by default (measured
+// 2026-12-29: 3, 6, 10 and 13 s of waiting gave 33.7, 36.6, 40.5 and 43.6 s of
+// delay where 30 s is set).
+//
+// range: dash.js's DVR window { start, end }; delay: the live delay; position:
+// the element's time, all in seconds. Under 2 s, one segment, the page stays
+// where it is: the picture is already buffered there.
+export const FIRST_PLAY_SLACK_S = 2;
+export function firstPlayIsLate(range, delay, position) {
+    if (!range || !isFinite(range.start) || !isFinite(range.end)) return false;
+    if (!(delay > 0) || !isFinite(position)) return false;
+    return Math.max(range.end - delay, range.start) - position > FIRST_PLAY_SLACK_S;
+}

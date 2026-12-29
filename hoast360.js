@@ -24,7 +24,7 @@
 
 import * as dashjs from 'dashjs';
 import { WasmOpusBackend } from './dependencies/WasmOpusBackend.js';
-import { dvrStartDelta } from './dependencies/DvrWindow.js';
+import { dvrStartDelta, firstPlayIsLate } from './dependencies/DvrWindow.js';
 import { truePeak } from './dependencies/TruePeak.js';
 import videojs from 'video.js';
 import 'videojs-contrib-dash'
@@ -854,6 +854,7 @@ export class HOAST360 {
         });
         this.videoPlayer.on('play', function () {
             scope._userPaused = false;
+            if (!scope._playbackStarted) scope._firstPlayAtLiveDelay();
             scope._playbackStarted = true;
             // autoplay policy: the context starts suspended; the play click is the
             // user gesture that may resume it. PlaybackEventHandler covers the
@@ -1356,6 +1357,24 @@ export class HOAST360 {
         };
         console.log('HOAST360: element fullscreen unavailable; using the CSS '
             + 'fullscreen that keeps the 360 view');
+    }
+
+    // The first Play of a visit starts at the live delay, however long the page
+    // stood ready before it (firstPlayIsLate in dependencies/DvrWindow.js says
+    // why dash.js does not see to that). Only the first: a viewer who pauses
+    // and presses Play again goes on where they stopped.
+    _firstPlayAtLiveDelay() {
+        try {
+            const mp = this.videoPlayer.dash.mediaPlayer;
+            if (!mp.isDynamic()) return;
+            const metrics = mp.getDashMetrics();
+            const info = metrics.getCurrentDVRInfo('video') || metrics.getCurrentDVRInfo('audio');
+            const at = this.videoPlayer.currentTime();
+            if (!firstPlayIsLate(info && info.range, mp.getTargetLiveDelay(), at)) return;
+            console.log('HOAST360: Play pressed late, moving from '
+                + at.toFixed(1) + ' s to the live delay');
+            mp.seekToOriginalLive();
+        } catch (e) { /* no stream yet: dash.js picks the start itself */ }
     }
 
     // iOS HAS A THIRD AudioContext STATE, AND IT IS NOT 'suspended'.
