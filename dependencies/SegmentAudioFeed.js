@@ -531,6 +531,7 @@ export default class SegmentAudioFeed {
         this.feedBus.gain.value = 1;   // and it stays at one: a flush fades the run's own bus (see _flush)
         /** @type {GainNode|null} */
         this.runBus = null;            // this run's GainNode into feedBus, made on its first node
+        this._ending = 0;              // stopped nodes whose ended event has not come yet (_endNodes)
 
         // TWO EPOCHS. An epoch is one encoder run's timeline: a restart starts
         // the media times and segment numbers again from zero, so the same
@@ -1118,7 +1119,8 @@ export default class SegmentAudioFeed {
         this._listeners.forEach(function (l) { l.target.removeEventListener(l.type, l.fn, l.opts); });
         this._listeners = [];
         this._flush(0);
-        try { this.feedBus.disconnect(); } catch (e) { /* already detached */ }
+        // with nodes still ending, the last of them takes the bus off (_endNodes)
+        if (!this._ending) { try { this.feedBus.disconnect(); } catch (e) { /* already detached */ } }
         this.segs.forEach(function (sg) { if (sg.refetchTimer) clearTimeout(sg.refetchTimer); });
         this.segs.clear(); this.ring = []; this.inits.clear(); this._decoding = 0;
         // the backend was made for this feed, and its worker with the libopus
@@ -4566,6 +4568,34 @@ export default class SegmentAudioFeed {
         return bus;
     }
 
+    // STOP NODES, AND LET GO OF THEM WHEN THEY HAVE ENDED. A source is only
+    // processed while it is connected to the destination. One that is stopped
+    // and disconnected before the audio thread has got to its stop time never
+    // ends, and WebKit keeps it with its buffer for as long as the context
+    // lives: 370 such buffers held 1.1 GB, a garbage collection freed none
+    // (WebKit 26.4; Safari 27.3 does end such a source). A timer cannot tell
+    // when that moment is, since the context's clock may run slower than the
+    // wall clock or stand still. The ended event can, and it also comes for a
+    // node stopped before its start.
+    // bus: the run's GainNode, disconnected after the last of its nodes.
+    /** @param {FeedNode[]} nodes @param {GainNode|null} bus @param {number} [stopAt] context time, now when left out */
+    _endNodes(nodes, bus, stopAt) {
+        const self = this;
+        let left = nodes.length;
+        const off = function (n) { try { n.disconnect(); } catch (e) { /* already detached */ } };
+        if (!left) { if (bus) off(bus); return; }
+        this._ending += left;
+        nodes.forEach(function (n) {
+            n.src.onended = function () {
+                n.src.onended = null;
+                off(n.gain);
+                if (--left === 0 && bus) off(bus);
+                if (--self._ending === 0 && self.destroyed) off(self.feedBus);
+            };
+            try { n.src.stop(stopAt || 0); } catch (e) { /* already stopped */ }
+        });
+    }
+
     // atCtx: the fade starts at that context time rather than now (the hand-
     // over, _degrade); what is scheduled plays on unchanged until then.
     // Returns the context time the fade starts at. A flush while the breaker
@@ -4586,16 +4616,10 @@ export default class SegmentAudioFeed {
                 if (fadeS > 0) p.linearRampToValueAtTime(0, t0 + fadeS);
                 else p.setValueAtTime(0, t0);
             } catch (e) { /* already detached */ }
-            setTimeout(function () { try { bus.disconnect(); } catch (e) { /* already detached */ } }, (t0 - now + fadeS + 0.05) * 1000);
         }
         const nodes = this.nodes;
         this.nodes = [];
-        const stopAt = t0 + fadeS + 0.002;
-        nodes.forEach(function (n) {
-            n.src.onended = null;
-            try { n.src.stop(stopAt); } catch (e) { /* already detached */ }
-            setTimeout(function () { try { n.gain.disconnect(); } catch (e) { /* already detached */ } }, (t0 - now + fadeS + 0.05) * 1000);
-        });
+        this._endNodes(nodes, bus, t0 + fadeS + 0.002);
         this.anchor = null;
         this.runFirstCtx = null;
         this.nextT = null;
@@ -4755,11 +4779,7 @@ export default class SegmentAudioFeed {
         });
         if (!fill) return;
         if (end - now <= HOLE_WAIT_SLACK_S + (this._decodedNear(last.endT) ? 0 : this._decodeCostS)) return;
-        drop.forEach(function (n) {
-            n.src.onended = null;
-            try { n.src.stop(); } catch (e) { /* already stopped */ }
-            try { n.gain.disconnect(); } catch (e) { /* already detached */ }
-        });
+        this._endNodes(drop, null);
         this.nodes = keep;
         this.nextT = last.endT;
         this.nextCtx = last.endCtx;
