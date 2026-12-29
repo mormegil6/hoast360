@@ -51,7 +51,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf85';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf86';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -760,15 +760,7 @@ export class HOAST360 {
             // unconditional close made this.context permanently 'closed' for
             // the rest of that page's life, with no reload and no way back.
             if (e.persisted) return;
-            // The feed holds the decoded sound and the decoder's worker. Safari
-            // keeps part of an unloaded page's memory for as long as the tab
-            // lives: about 75 MB per reload of a playing page, and about 33 MB
-            // once the feed is destroyed here (memory footprint in Safari 27.3
-            // on macOS, 2026-12-29).
-            try { if (scope.audioFeed) scope.audioFeed.destroy(); }
-            catch (e2) { /* going away regardless */ }
-            try { if (scope.context && scope.context.state !== 'closed') scope.context.close(); }
-            catch (e2) { /* already gone */ }
+            scope._releaseAudio();
         });
 
         // DISABLE BFCACHE FOR THIS PAGE, experimental, opt-in via
@@ -1029,6 +1021,26 @@ export class HOAST360 {
         }, STALL_CHECK_INTERVAL_MS);
     }
 
+    // Shuts the audio down for good, for a page that is going away: the feed
+    // (decoded sound and the decoder's worker), the graph, the context. The
+    // convolvers and the limiter lose their input before the context closes,
+    // because WebKit keeps a node with a tail that loses its input afterwards,
+    // and with it the whole context, for as long as the tab lives: about 9 MB
+    // and a thread per reload (WebKit 626.1, 2026-12-29). Returns the promise
+    // of close(), or null when there is nothing to close.
+    _releaseAudio() {
+        try { if (this.audioFeed) this.audioFeed.destroy(); }
+        catch (e) { /* going away regardless */ }
+        try {
+            if (this.decoder) this.decoder.in.disconnect();
+            if (this.masterGain) this.masterGain.disconnect();
+        } catch (e) { /* nothing connected yet */ }
+        try {
+            if (this.context && this.context.state !== 'closed') return this.context.close();
+        } catch (e) { /* already gone */ }
+        return null;
+    }
+
     // RELEASE THE AUDIO BEFORE MINTING ANOTHER. Every reload constructs a new
     // realtime AudioContext, and WebKit does not reclaim the old one on its own:
     // after a few reloads in one Safari process a fresh context runs, renders and
@@ -1038,18 +1050,10 @@ export class HOAST360 {
     // should cover this, but a recovery reload is the one path that can afford to
     // be certain, so close explicitly and let the reload proceed either way.
     _recoverByReload() {
-        try {
-            if (this.audioFeed && typeof this.audioFeed.destroy === 'function')
-                this.audioFeed.destroy();
-        } catch (e) { /* going away regardless */ }
         const go = function () { window.location.reload(); };
-        try {
-            if (this.context && this.context.state !== 'closed') {
-                const p = this.context.close();
-                if (p && p.then) { p.then(go, go); return; }
-            }
-        } catch (e) { /* fall through */ }
-        go();
+        const closing = this._releaseAudio();
+        if (closing && closing.then) closing.then(go, go);
+        else go();
     }
 
     // The in-place half of torn-down recovery, shared by the fast emptied
