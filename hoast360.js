@@ -222,8 +222,8 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
         // NEVER RESTORE A REMEMBERED AUDIO TRACK. dash.js persists the last
         // selected track to localStorage and restores it on every later
         // session, per origin. There is exactly one correct audio track here,
-        // the ambisonic programme, and the feed selects it by codec and channel
-        // count; the only other set in the manifest is the silent stereo
+        // the ambisonic programme, and the feed selects it by codec and
+        // bitrate; the only other set in the manifest is the silent stereo
         // keep-alive. So a remembered choice can only ever be the wrong one,
         // and on the native feed backend restoring it starves the decoder:
         // measured on a Galaxy S25 as 2 channels, degraded,

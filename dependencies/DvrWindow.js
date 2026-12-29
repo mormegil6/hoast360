@@ -39,10 +39,10 @@ export function dvrStartDelta(mpd) {
 // The first Play on a live page: is the page further behind live than it should
 // be? dash.js places a live page when the manifest loads and does not move it
 // while it is paused, so a viewer who reads the page for N seconds before
-// pressing Play would stay N seconds further behind for the whole visit. dash.js
-// corrects only what is over its liveCatchup.maxDrift, 12 s by default (measured
+// pressing Play would stay N seconds further behind for the whole visit (measured
 // 2026-12-29: 3, 6, 10 and 13 s of waiting gave 33.7, 36.6, 40.5 and 43.6 s of
-// delay where 30 s is set).
+// delay where 30 s is set). dash.js's own catch-up (liveCatchup) corrects none of
+// it: it is off unless the manifest is a low-latency one, and ours is not.
 //
 // range: dash.js's DVR window { start, end }; delay: the live delay; position:
 // the element's time, all in seconds. Under 2 s, one segment, the page stays
