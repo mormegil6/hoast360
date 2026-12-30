@@ -25,7 +25,7 @@
 import * as dashjs from 'dashjs';
 import { WasmOpusBackend } from './dependencies/WasmOpusBackend.js';
 import { dvrStartDelta, firstPlayIsLate } from './dependencies/DvrWindow.js';
-import { truePeak } from './dependencies/TruePeak.js';
+import { OutputPeakMeter } from './dependencies/OutputPeakMeter.js';
 import videojs from 'video.js';
 import 'videojs-contrib-dash'
 import 'videojs-http-source-selector';
@@ -102,10 +102,6 @@ const LIMITER = { threshold: -2, knee: 0, ratio: 20, attack: 0.003, release: 0.1
 const LIMITER_GECKO = { threshold: 0, knee: 0, ratio: 20, attack: 0.003, release: 0.1, trimDb: 0, transparentDb: -3 };
 const LIMITER_SET = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent) ? LIMITER_GECKO : LIMITER;
 const LIMITER_LOOKAHEAD_S = 0.006;
-// The peak meter on the decoder's output (readOutputPeak): the largest
-// analyser window, 0.68 s at 48 kHz, so a page reading it four times a
-// second sees every sample.
-const PEAK_WINDOW = 32768;
 
 // Released Chromium's MSE ignores the edit list on the live video track, so it
 // paints the picture early by the edit's net delay (1.6 to 2.0 s measured on
@@ -1033,6 +1029,7 @@ export class HOAST360 {
     _releaseAudio() {
         try { if (this.audioFeed) this.audioFeed.destroy(); }
         catch (e) { /* going away regardless */ }
+        if (this._peakMeter) { this._peakMeter.close(); this._peakMeter = null; }
         try {
             if (this.decoder) this.decoder.in.disconnect();
             if (this.masterGain) this.masterGain.disconnect();
@@ -2170,6 +2167,7 @@ export class HOAST360 {
         // feed teardown must run before dash.mediaPlayer.reset() so no
         // listener remains on a dead MediaPlayer
         if (this.audioFeed) { this.audioFeed.destroy(); this.audioFeed = null; }
+        if (this._peakMeter) { this._peakMeter.close(); this._peakMeter = null; }
         // null-guards: with graph construction deferred to the first decode, a
         // reset() can arrive before _setupAudio ever ran (masterGain is still
         // the number 0 then), and an unguarded dereference wedges reset()
@@ -2376,17 +2374,14 @@ export class HOAST360 {
         return this._limiterOn ? LIMITER_SET.transparentDb : 0;
     }
 
-    // The true peak of the decoder's output over the last 0.68 s, in dBTP
-    // (TruePeak.js), both ears, before the loudness gain and the volume; null
-    // before the audio graph exists, -Infinity in silence. A page that wants
-    // to miss nothing reads it at least every 0.68 s.
+    // The highest true peak of the decoder's output, in dBTP, measured since
+    // the last call (OutputPeakMeter.js), both ears, before the loudness gain
+    // and the volume; null before the audio graph exists, -Infinity in silence.
+    // A worker measures, so a peak is reported one call after the one that
+    // took it. A page that wants to miss nothing calls at least every 0.5 s.
     readOutputPeak() {
-        if (!this._peakTaps) return null;
-        let m = 0;
-        for (const a of this._peakTaps) {
-            a.getFloatTimeDomainData(this._peakBuf);
-            m = truePeak(this._peakBuf, m);
-        }
+        if (!this._peakMeter) return null;
+        const m = this._peakMeter.read();
         return m > 0 ? 20 * Math.log10(m) : -Infinity;
     }
 
@@ -2576,15 +2571,8 @@ export class HOAST360 {
         this.loudnessGain.gain.value = Math.pow(10, (this._loudnessDb || 0) / 20);
         this.decoder.out.connect(this.loudnessGain);
         this.loudnessGain.connect(this.masterGain);
-        this._peakSplit = ctx.createChannelSplitter(2);
-        this.decoder.out.connect(this._peakSplit);
-        this._peakTaps = [0, 1].map(function (i) {
-            const a = ctx.createAnalyser();
-            a.fftSize = PEAK_WINDOW;
-            scope._peakSplit.connect(a, i);
-            return a;
-        });
-        this._peakBuf = new Float32Array(PEAK_WINDOW);
+        if (this._peakMeter) this._peakMeter.close();
+        this._peakMeter = new OutputPeakMeter(ctx, this.decoder.out);
 
         let tail = this.masterGain;
         if (this._limiterOn) {
