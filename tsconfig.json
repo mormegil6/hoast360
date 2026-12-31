@@ -21,6 +21,8 @@
     },
     "files": [
         "types/globals.d.ts",
-        "dependencies/SegmentAudioFeed.js"
+        "dependencies/SegmentAudioFeed.js",
+        "dependencies/PresentationDelay.js",
+        "dependencies/FrameRing.js"
     ]
 }

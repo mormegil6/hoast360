@@ -179,17 +179,6 @@ const PF_SANE_MS = 1000;
 // to set a value for all of them. Safari does not get here: its frame times
 // are not trusted (PF_SANE_MS).
 const DISPLAY_LAG_S = (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) ? 0.027 : 0;
-// What the 360 view adds on top of that on Android, where the frame is drawn
-// into the WebGL canvas at the next animation frame and the canvas is then
-// composited like any page content. On a Zenfone 9 the photodiode put the 360
-// view 7 ms later than the plain video at 120 Hz and 6 ms later at 60 Hz
-// (studies/av-offset, zfc against zfd, 2026-12-15). A OnePlus 5T showed 38 ms
-// (64 against 26 after expectedDisplayTime, op22), so an older phone hears
-// the 360 view's sound about 30 ms early; that is inside EBU R37's 40 ms, and
-// a value between the two would put both phones further off the 5 ms a
-// single stage is allowed. 0 elsewhere, like DISPLAY_LAG_S, for lack of a
-// measurement.
-const CANVAS_LAG_S = (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) ? 0.007 : 0;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // The page's sound delay is held to this either way. The measured gaps
 // between sound and picture at the screen are 0 to 80 ms (studies/av-offset
@@ -494,7 +483,7 @@ const HANDOVER_LEAD_S = 0.25;
  * @property {number} endCtx
  * @property {number} endT
  */
-/** @typedef {{ ctxAt: number, mediaAt: number, exact: boolean }} Anchor */
+/** @typedef {{ ctxAt: number, mediaAt: number, exact: boolean, lead: number|null }} Anchor */
 /** @typedef {{ [k: string]: any }} Loose  a structure typed no further */
 
 const PHASES = {
@@ -549,8 +538,10 @@ export default class SegmentAudioFeed {
         // negative: earlier), for a screen that shows the picture after the
         // sound reaches the ear. Set by the page; see setAudioDelay.
         this.audioDelayS = SegmentAudioFeed.clampDelay(opts.audioDelayS);
-        // true while the picture is the 360 view's canvas rather than the video element
-        this._viewOnCanvas = typeof opts.viewOnCanvas === 'function' ? opts.viewOnCanvas : null;
+        // How far the sound is held behind the element, in seconds, while the
+        // 360 view chooses its frames by the sound (FrameRing.js, pictureDueAt);
+        // null while the picture is the video element itself.
+        this._pictureLead = typeof opts.pictureLeadS === 'function' ? opts.pictureLeadS : null;
         /** @type {{ emptyS: number, trimS: number }|null} */
         this.elstEdit = null;        // { emptyS, trimS } from the latest video init that had an edit list
         /** @type {string|null} */
@@ -578,7 +569,7 @@ export default class SegmentAudioFeed {
         /** @type {number|null} */
         this.runFirstCtx = null;     // context time this run's first node starts at (_audibleEnd)
         /** @type {Anchor|null} */
-        this.anchor = null;          // { ctxAt, mediaAt, exact }: media m plays at ctxAt + (m - mediaAt); exact: on the frame clock (_clockPair)
+        this.anchor = null;          // { ctxAt, mediaAt, exact, lead }: media m plays at ctxAt + (m - mediaAt); exact: on the frame clock (_clockPair); lead: what _lead() was
         /** @type {number|null} */
         this.nextT = null;           // media time of the next junction
         /** @type {number|null} */
@@ -895,6 +886,8 @@ export default class SegmentAudioFeed {
             audioPath: this.status(),
             renderReady: this.renderReady,
             seams: this._seamLog || [], counters: this.counters,
+            // held behind the element by this much for the 360 view; null: the element is the picture
+            pictureLeadMs: this._lead() === null ? null : this._lead() * 1000,
             // the frame clock: on, waiting for frames, or refused with the report that showed it is on another clock
             frameClock: this._pfUntrusted ? { untrusted: this._pfUntrusted } : (this._pf && this._pf.n >= PF_MIN_FRAMES ? 'on' : 'waiting'),
             fadedAt: this.fadedAt,
@@ -1043,16 +1036,58 @@ export default class SegmentAudioFeed {
         const f = this._pf;
         if (!f || this._pfEl !== el || f.n < PF_MIN_FRAMES) return null;
         if (el.paused || el.seeking || el.playbackRate !== 1 || P - f.at > PF_MAX_AGE_MS) return null;
-        const canvas = this._viewOnCanvas && this._viewOnCanvas() ? CANVAS_LAG_S : 0;
-        return P / 1000 + f.c - DISPLAY_LAG_S - canvas;
+        const lead = this._lead();
+        return P / 1000 + f.c - (lead === null ? DISPLAY_LAG_S : lead);
     }
 
-    // context time heard at the speakers at page time P, or null
+    // context time of the feed's sample heard at the speakers at page time P,
+    // or null. The output timestamp is the context's: what left the feed
+    // reaches the context's output graphLatency later (the limiter).
     _heardAt(P) {
         if (typeof this.ctx.getOutputTimestamp !== 'function') return null;
         const ts = this.ctx.getOutputTimestamp();
         if (!(ts && ts.contextTime > 0 && ts.performanceTime > 0)) return null;
-        return ts.contextTime + (P - ts.performanceTime) / 1000;
+        const c = ts.contextTime + (P - ts.performanceTime) / 1000;
+        return c - this.graphLatency - this._stampLacks(c + (performance.now() - P) / 1000);
+    }
+
+    // What the output timestamp leaves out of the way to the speakers, in
+    // seconds. Safari's names the sample being rendered, not the one heard
+    // (WebKit bug 332977): with AirPods that is 160 ms. Told from the timestamp
+    // itself, so that a Safari that mends it is not corrected twice: how far it
+    // lies behind the context's clock, against the latency the context reports
+    // at that moment, by the majority of the last 15 readings: single ones
+    // jitter by a render quantum, and a change of output (AirPods to the
+    // speakers) must not weigh old readings against a new latency.
+    // c: the context time it gives for now.
+    _stampLacks(c) {
+        const reported = this.ctx.outputLatency || this.ctx.baseLatency || 0;
+        this._stampShort = (this._stampShort || []).concat(this.ctx.currentTime - c < reported / 2).slice(-15);
+        return this._stampShort.filter(Boolean).length > this._stampShort.length / 2 ? reported : 0;
+    }
+
+    _lead() {
+        return this._pictureLead ? this._pictureLead() : null;
+    }
+
+    // the media time a run started now begins with, the picture being at playhead
+    _startsFrom(playhead) {
+        return playhead - (this._lead() || 0) + START_LEAD_S + this.outputLatency;
+    }
+
+    // Media time of the picture that belongs to the sound heard at page time P,
+    // or null while no sound is placed there: what the 360 view draws by. From
+    // the sound as scheduled, so a correction in it moves the picture too.
+    pictureDueAt(P) {
+        if (this.state !== 'running' || this.anchor === null) return null;
+        const c = this._heardAt(P);
+        if (c === null) return null;
+        // before the run's first sample, what is heard is not this run's (a
+        // clip that loops still plays its end)
+        if (this.runFirstCtx === null || c < this.runFirstCtx) return null;
+        const n = this.nodes.find(function (x) { return x.endCtx > c; });
+        const m = n ? n.endT - (n.endCtx - c) : this.anchor.mediaAt + (c - this.anchor.ctxAt);
+        return m - this.presentationShiftS + this.audioDelayS;
     }
 
     // one instant on both clocks: { media, ctx, exact }. exact: from the frame
@@ -1064,7 +1099,7 @@ export default class SegmentAudioFeed {
         const heard = pic === null ? null : this._heardAt(P);
         if (pic !== null && heard !== null)
             return { media: pic + this.presentationShiftS - this.audioDelayS, ctx: heard, exact: true };
-        return { media: this._masterTime(el), ctx: this.ctx.currentTime - this.outputLatency, exact: false };
+        return { media: this._masterTime(el) - (this._lead() || 0), ctx: this.ctx.currentTime - this.outputLatency, exact: false };
     }
 
     _masterTime(el) {
@@ -1145,6 +1180,7 @@ export default class SegmentAudioFeed {
             self._on(el, 'play', function () { self._resume(); });
             self._on(el, 'playing', function () { self._resume(); });
             self._on(el, 'seeking', function () {
+                const wrapped = self._hasWrapped(el);
                 // a seek onto a restarted encoder's new run (_followPicture)
                 self._noteJump(el, false);
                 // A seek can land anywhere, including on content whose decoded
@@ -1152,7 +1188,7 @@ export default class SegmentAudioFeed {
                 self._forgetFetched();
                 // the jump is this seek's, not one to detect later (_pump)
                 self._lastPumpT = undefined;
-                self._flush(RAMP_S);
+                self._flush(RAMP_S, wrapped ? self._heldUntil() : undefined);
                 self.state = self.state === 'paused' ? 'paused' : 'stalled';
             });
             self._on(el, 'seeked', function () {
@@ -1178,9 +1214,24 @@ export default class SegmentAudioFeed {
 
     _enterPaused() {
         // scheduled sources keep playing through a paused element unless
-        // stopped: the classic trap. Fade, stop, keep all caches.
-        this._flush(RAMP_S);
+        // stopped: the classic trap. Fade, stop, keep all caches. At the
+        // clip's end the sound held behind the element still plays out.
+        const el = this.getElement();
+        this._flush(RAMP_S, el && el.ended ? this._heldUntil() : undefined);
         this.state = 'paused';
+    }
+
+    // the clock went back because a looping clip starts again, and no viewer moved it
+    _hasWrapped(el) {
+        return el.loop && isFinite(el.duration) && el.currentTime < 1
+            && this._lastPumpT !== undefined && this._lastPumpT > el.duration - 1;
+    }
+
+    // Context time at which the sound that belongs to the element's present
+    // moment is due while it is held behind the element (_lead): what is
+    // scheduled up to there still has its picture to come.
+    _heldUntil() {
+        return this.ctx.currentTime + (this._lead() || 0);
     }
 
     _enterStalled() {
@@ -2783,7 +2834,7 @@ export default class SegmentAudioFeed {
     // (tests/player-audio, slow-decode-late, 2.2 s later).
     _startNeedsFirst(entry, playhead) {
         if (this.anchor !== null) return false;
-        const startT = playhead + START_LEAD_S + this.outputLatency;
+        const startT = this._startsFrom(playhead);
         for (const p of this.segs.values())
             if (this._downloading(p) && p.epoch === entry.epoch && (p.pk || '') === (entry.pk || '')
                 && Math.abs((p.t + p.dur) - entry.t) < JOIN_TOL_S)
@@ -2910,15 +2961,14 @@ export default class SegmentAudioFeed {
     // the start would play some of the first frontS seconds of the chunk at
     // chunkT, the front its cold decode discarded (a decoded chunk's
     // discardS), within COLD_DEADLINE_S of starting. The start plays
-    // from START_LEAD_S plus the output latency past the playhead
-    // (_schedule). Where the front lies wholly before that point it is never
+    // from the media time _startsFrom gives (_schedule). Where the front lies wholly before that point it is never
     // played and costs nothing. A chunk further on is reached by the running
     // chain, which has its own deadlines for a warm decode (_ensureDecoded,
     // and COLD_DEADLINE_S in _schedule); counting it here held every chunk
     // ahead of a start that a slow device had not made yet, and delayed
     // that start by 2.2 s (tests/player-audio, slow-decode-late).
     _coldFrontAhead(chunkT, frontS, playhead) {
-        const startT = playhead + START_LEAD_S + this.outputLatency;
+        const startT = this._startsFrom(playhead);
         return this.anchor === null && chunkT + frontS > startT && chunkT < startT + COLD_DEADLINE_S;
     }
 
@@ -3627,11 +3677,12 @@ export default class SegmentAudioFeed {
             this.counters.resyncs++;
             console.log('SegmentAudioFeed: clock jumped back ' + (this._lastPumpT - nowT).toFixed(2)
                 + 's with no seek event (loop rewind); rebuilding');
+            const wrapped = this._hasWrapped(el);
             this._noteJump(el, false);
             this._forgetFetched();
             this._lastPumpT = nowT;
             if (this.degraded) { if (this._holding) this._flush(RAMP_S); return; }
-            this._flush(0);
+            this._flush(0, wrapped ? this._heldUntil() : undefined);
             if (this.state === 'running') this.state = 'stalled';
             if (!el.paused) this._resume();
         } else {
@@ -3704,6 +3755,12 @@ export default class SegmentAudioFeed {
         // 100 ms class with no other observable event
         if (this.pumpCount % 10 === 1)
             this.outputLatency = (this.ctx.outputLatency || this.ctx.baseLatency || 0) + this.graphLatency;
+
+        // the picture has moved between the 360 view and the video element
+        // (picture-in-picture): the sound starts again where it belongs to the
+        // new one, for the same reason as in setAudioDelay
+        const lead = this._lead();
+        if (this.anchor !== null && lead !== this.anchor.lead) { this._hardResync('picture-lead'); return; }
 
         this._watchFrames(el);
         this._watchClock(el);
@@ -3844,10 +3901,13 @@ export default class SegmentAudioFeed {
                 if (P - this._pfWaitFrom < PF_WAIT_MS) { this._deadlineIn(0.02); return; }
             }
             this._pfWaitFrom = null;
-            this.anchor = { ctxAt: pair.ctx, mediaAt: pair.media, exact: pair.exact };
-            const into = Math.max(0, (pair.media - chunk.rec.t) + (now + START_LEAD_S - pair.ctx));
+            this.anchor = { ctxAt: pair.ctx, mediaAt: pair.media, exact: pair.exact, lead: this._lead() };
+            const from = (pair.media - chunk.rec.t) + (now + START_LEAD_S - pair.ctx);
+            // held behind the element (_lead), the sound can be due from just
+            // before this chunk: then it starts that much later
+            const into = Math.max(0, from), startAt = now + START_LEAD_S + Math.max(0, -from);
             if (into < chunk.rec.dur) {
-                this._startNode(chunk.rec, into, now + START_LEAD_S, true);
+                this._startNode(chunk.rec, into, startAt, true);
                 // The anchor node's endCtx works out to exactly
                 // anchor.ctxAt + (nextT - anchor.mediaAt), i.e. nextCtx, so the
                 // next chunk has a crossfade partner waiting and the junction
@@ -4072,7 +4132,7 @@ export default class SegmentAudioFeed {
         if (leftMs <= 0) return false;
         const el = this.getElement();
         const passMs = el && !el.paused && !el.seeking
-            ? (rec.t + rec.discardS - (playhead + START_LEAD_S + this.outputLatency)) * 1000 : Infinity;
+            ? (rec.t + rec.discardS - this._startsFrom(playhead)) * 1000 : Infinity;
         this._wakeIn(Math.min(leftMs, passMs));
         return true;
     }

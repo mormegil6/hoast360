@@ -17,3 +17,9 @@ declare module 'node:path';
 // clears nothing.
 declare function clearTimeout(id: number | null | undefined): void;
 declare function clearInterval(id: number | null | undefined): void;
+
+// Element Timing: not in TypeScript's DOM library
+declare class PerformanceElementTiming extends PerformanceEntry {
+    readonly identifier: string;
+    readonly presentationTime: number | null;
+}

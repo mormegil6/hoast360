@@ -21,6 +21,9 @@
 //    the controls' half-view azimuth limit for a dragged window view.
 //  - init() keeps the scene when loadedmetadata fires again on the same video
 //    element (a MediaSource re-attach); see the comment there.
+//  - each drawing takes the frame that belongs to the sound heard when it
+//    reaches the screen (../FrameRing.js, ../PresentationDelay.js); without
+//    requestVideoFrameCallback the newest frame, as upstream
 
 import videojs from 'video.js';
 import WebXRPolyfill from 'webxr-polyfill';
@@ -29,6 +32,8 @@ import OrbitOrientationControls from './orbit-orientation-controls.js';
 import { buildMovieScreens, normalizeProjection, isHalfSphere } from './projection.js';
 import CanvasPlayerControls from './canvas-player-controls';
 import { isMobileTabletVRDevice } from '../UserAgentChecker.js';
+import PresentationDelay from '../PresentationDelay.js';
+import FrameRing, { LEAD_S } from '../FrameRing.js';
 import './big-vr-play-button';
 import './cardboard-button';
 import './plugin.css';
@@ -39,6 +44,16 @@ const Plugin = videojs.getPlugin('plugin');
 
 // Default options for the plugin.
 const defaults = {};
+
+// From the presentation time to the light, which no page can learn: 10 ms on a
+// OnePlus 5T (60 Hz), 6 on a Galaxy S25 and a ZenFone 9 (120 Hz), measured with
+// a photodiode (studies/av-offset, 2026-12-30 and 31). The middle leaves 2 ms.
+const PANEL_MS = 8;
+// From the drawing to the presentation while nothing has been measured: what
+// Chrome on Android starts with, and what a photodiode saw on an iPhone XS in
+// Safari, which does not report it (its sound 3 ms after the picture then, over
+// 21 minutes, 2026-12-31).
+const PATH_MS = PresentationDelay.supported() ? 50 : 44;
 
 class Xr extends Plugin {
 
@@ -74,6 +89,7 @@ class Xr extends Plugin {
         this.handleVrDisplayDeactivate_ = videojs.bind(this, this.handleVrDisplayDeactivate_);
         this.onXRSessionEnd_ = videojs.bind(this, this.onXRSessionEnd_);
         this.handleResize_ = videojs.bind(this, this.handleResize_);
+        this.handleHidden_ = videojs.bind(this, this.handleHidden_);
         this.animate_ = videojs.bind(this, this.animate_);
         this.currentSession = null;
 
@@ -259,22 +275,20 @@ class Xr extends Plugin {
         // stays: neither source says anything useful before there is data.
         const vEl = this.getVideoEl_();
         if (this.videoTexture && vEl.readyState === vEl.HAVE_ENOUGH_DATA) {
-            if (this.frameCallbackSupported_ === undefined) {
+            if (this.framesFrom_ !== vEl) {
+                this.framesFrom_ = vEl;
                 this.frameCallbackSupported_ = typeof vEl.requestVideoFrameCallback === 'function';
                 if (this.frameCallbackSupported_) {
-                    const markFrame = () => {
-                        this.newVideoFrame_ = true;
-                        if (this.getVideoEl_() === vEl) vEl.requestVideoFrameCallback(markFrame);
+                    const frameCame = (now, metadata) => {
+                        if (this.getVideoEl_() !== vEl) return;
+                        vEl.requestVideoFrameCallback(frameCame);
+                        if (this.initialized_) this.storeFrame_(now, metadata);
                     };
-                    vEl.requestVideoFrameCallback(markFrame);
+                    vEl.requestVideoFrameCallback(frameCame);
+                    vEl.addEventListener('seeking', () => { if (this.getVideoEl_() === vEl) this.seeking_(); });
                 }
             }
-            if (this.frameCallbackSupported_) {
-                if (this.newVideoFrame_) {
-                    this.videoTexture.needsUpdate = true;
-                    this.newVideoFrame_ = false;
-                }
-            } else {
+            if (!this.frameCallbackSupported_) {
                 const n = vEl.webkitDecodedFrameCount;
                 if (n === undefined) {
                     this.videoTexture.needsUpdate = true;      // no signal; keep the old behaviour
@@ -296,7 +310,95 @@ class Xr extends Plugin {
         this.camera.getWorldDirection(this.cameraVector);
         this.animationFrameId_ = this.requestAnimationFrame(this.animate_);
 
+        // Drawn at every refresh, also when neither the frame nor the view
+        // changed. A phone in the hand moves the view at every refresh anyway,
+        // and on a OnePlus 5T the canvas takes 30 ms to the screen when drawn 30
+        // times a second and 50 ms when drawn 60 times (Chrome's queue stays one
+        // refresh deeper), so drawing on change made the delay follow the hand,
+        // faster than the sound can (studies/av-offset, opor, 2026-12-30).
+        //
+        // The canvas hidden and the video element itself on screen: a 4K copy
+        // per frame for a picture nobody sees costs the element its even pace.
+        if (!this.canvasShown_()) return;
+        // a headset session runs beside the page, whose timeline may stand
+        const at = this.xrActive ? performance.now() : document.timeline.currentTime;
+        this.chooseFrame_(at);
         this.renderer.render(this.scene, this.camera);
+        // a headset session presents on its own, not with the page
+        if (!this.xrActive) this.presentationDelay_.frameDrawn(at);
+    }
+
+    canvasShown_() {
+        return this.xrActive || (!document.hidden && this.renderer.domElement.getClientRects().length > 0);
+    }
+
+    // A hidden page draws nothing and is told of no frames, while the clip may
+    // play on: the frames waiting are then of a place long left.
+    handleHidden_() {
+        if (this.initialized_ && !this.canvasShown_()) this.frames_.clear();
+    }
+
+    // Copies the element's new frame into a texture of its own.
+    storeFrame_(now, metadata, provisional) {
+        this.standing_ = false;
+        if (!this.canvasShown_()) { this.frames_.clear(); return; }
+        // Safari gives the frame's time on another clock (WebKit bug 336220): the callback's own then
+        const edt = metadata.expectedDisplayTime;
+        const slot = this.frames_.store(metadata.mediaTime, Math.abs(edt - now) < 1000 ? edt : now, provisional || this.getVideoEl_().seeking);
+        if (slot < 0) return;
+        if (!this.frameTextures_.length) this.videoTexture.dispose();     // no longer needed
+        if (!this.frameTextures_[slot]) this.frameTextures_[slot] = this.videoTexture_(THREE.Texture);
+        this.frameTextures_[slot].needsUpdate = true;
+        this.renderer.initTexture(this.frameTextures_[slot]);      // copied now: the element moves on
+    }
+
+    // A seek: the frames waiting are of the place left. Not when a looping clip
+    // starts again, which it does only while it plays: its last frames belong to
+    // sound still to come.
+    seeking_() {
+        const el = this.getVideoEl_(), last = this.initialized_ ? this.frames_.newest() : null;
+        if (last && !(el.loop && !el.paused && el.currentTime < 0.5 && el.duration - last.media < 0.5)) this.frames_.clear();
+    }
+
+    // Puts the frame on the screens that is due when a drawing begun at page
+    // time `at` is seen.
+    chooseFrame_(at) {
+        const passed = this.lastDrawnAt_ === null ? 0 : at - this.lastDrawnAt_;
+        if (this.lastDrawnAt_ !== null) this.refreshes_ = this.refreshes_.concat(passed).slice(-31);
+        this.lastDrawnAt_ = at;
+        const refresh = this.refreshes_.slice().sort((a, b) => a - b)[this.refreshes_.length >> 1] || 0;
+        const el = this.getVideoEl_();
+        // Back on a view that was hidden, with the element paused: no frame may
+        // be reported any more. The element's picture is taken, until one is.
+        if (el.paused && !el.seeking && this.frameTextures_.length && !this.frames_.newest() && el.readyState >= el.HAVE_CURRENT_DATA)
+            this.storeFrame_(at, { mediaTime: el.currentTime, expectedDisplayTime: at }, true);
+        // from here until its next frame comes the element stands still
+        if ((el.paused && !el.ended) || el.readyState < el.HAVE_FUTURE_DATA || (el.seeking && this.frames_.landing)) this.standing_ = true;
+        let slot;
+        if (this.standing_ && !el.ended) slot = this.frames_.hold(passed);
+        else {
+            const path = this.xrActive ? null : this.presentationDelay_.seconds();
+            // the middle of the refresh the drawing is on the screen for
+            const seen = at + (path === null ? PATH_MS : path * 1000) + PANEL_MS + refresh / 2;
+            const held = !!this.soundIsHeld && this.soundIsHeld();
+            slot = this.frames_.pick(at, refresh, { media: held ? this.pictureDue(seen) : null, at: seen - (held ? LEAD_S * 1000 : 0) });
+        }
+        if (slot >= 0) this.movieScreen.material.map = this.frameTextures_[slot];  // the screens share one material
+    }
+
+    // Seconds the sound is to be held behind the element so that the frames are
+    // there when due; null where they cannot be kept.
+    pictureLead() {
+        return this.frameCallbackSupported_ ? LEAD_S : null;
+    }
+
+    videoTexture_(Type) {
+        const t = new Type(this.getVideoEl_());
+        t.generateMipmaps = false;
+        t.minFilter = THREE.LinearFilter;
+        t.magFilter = THREE.LinearFilter;
+        t.format = THREE.RGBFormat;
+        return t;
     }
 
     handleResize_() {
@@ -344,6 +446,7 @@ class Xr extends Plugin {
         // The renderer first: when the WebGL context is refused this throws
         // before anything else is built or the page is touched.
         this.createRenderer_();
+        this.presentationDelay_ = new PresentationDelay(this.player.el());
 
         this.xrSupported = false;
         this.camera = new THREE.PerspectiveCamera(75, this.player.currentWidth() / this.player.currentHeight(), 1, 1000);
@@ -352,14 +455,14 @@ class Xr extends Plugin {
         this.camera.layers.enable(1);
 
         this.scene = new THREE.Scene();
-        this.videoTexture = new THREE.VideoTexture(this.getVideoEl_());
-
-        // shared regardless of wether VideoTexture is used or
-        // an image canvas is used
-        this.videoTexture.generateMipmaps = false;
-        this.videoTexture.minFilter = THREE.LinearFilter;
-        this.videoTexture.magFilter = THREE.LinearFilter;
-        this.videoTexture.format = THREE.RGBFormat;
+        // on the screens until the first frame has been stored, and for good
+        // where the browser does not announce its frames
+        this.videoTexture = this.videoTexture_(THREE.VideoTexture);
+        this.frames_ = new FrameRing();
+        this.frameTextures_ = [];
+        this.refreshes_ = [];
+        this.lastDrawnAt_ = null;
+        this.standing_ = false;
 
         // One mesh for the 360 sphere and the 180 mono screen, two (one per eye, on
         // layers 1 and 2) for VR180 side by side and stereo 360 top and bottom.
@@ -477,6 +580,7 @@ class Xr extends Plugin {
         this.on(this.player, 'fullscreenchange', this.handleResize_);
         window.addEventListener('vrdisplaypresentchange', this.handleResize_, true);
         window.addEventListener('resize', this.handleResize_, true);
+        document.addEventListener('visibilitychange', this.handleHidden_);
         // these are triggered by the carboard button:
         window.addEventListener('vrdisplayactivate', this.handleVrDisplayActivate_, true);
         window.addEventListener('vrdisplaydeactivate', this.handleVrDisplayDeactivate_, true);
@@ -539,6 +643,14 @@ class Xr extends Plugin {
 
     reset() {
         this.initFailed_ = null;
+        if (this.presentationDelay_) {
+            this.presentationDelay_.dispose();
+            this.presentationDelay_ = null;
+        }
+        if (this.frameTextures_) {
+            this.frameTextures_.forEach((t) => t.dispose());
+            this.frameTextures_ = null;
+        }
         if (!this.initialized_) {
             return;
         }
@@ -554,6 +666,7 @@ class Xr extends Plugin {
         }
 
         window.removeEventListener('resize', this.handleResize_, true);
+        document.removeEventListener('visibilitychange', this.handleHidden_);
         window.removeEventListener('vrdisplaypresentchange', this.handleResize_, true);
         window.removeEventListener('vrdisplayactivate', this.handleVrDisplayActivate_, true);
         window.removeEventListener('vrdisplaydeactivate', this.handleVrDisplayDeactivate_, true);

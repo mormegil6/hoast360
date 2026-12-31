@@ -52,7 +52,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf91';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf92';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -102,7 +102,11 @@ const LIMITER = { threshold: -2, knee: 0, ratio: 20, attack: 0.003, release: 0.1
 const LIMITER_GECKO = { threshold: 0, knee: 0, ratio: 20, attack: 0.003, release: 0.1, trimDb: 0, transparentDb: -3 };
 const LIMITER_SET = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent) ? LIMITER_GECKO : LIMITER;
 const LIMITER_LOOKAHEAD_S = 0.006;
-
+// The binaural filters are 256 samples long at 44.1 kHz with their peak in the
+// middle, in every order, so the sound leaves them half a filter later. A rig
+// recording heard each beep 3.2 to 3.4 ms after its scheduled time with the
+// limiter allowed for (OnePlus 5T, 2026-12-30).
+const FILTER_DELAY_S = 128 / 44100;
 // Released Chromium's MSE ignores the edit list on the live video track, so it
 // paints the picture early by the edit's net delay (1.6 to 2.0 s measured on
 // live joins; Chromium 537235698, reproduced at mse-edit-list-repro, fixed from
@@ -1504,6 +1508,10 @@ export class HOAST360 {
         // The projection has to reach the plugin before src() below: the scene
         // is built on the first loadedmetadata.
         this.videoPlayer.xr().setProjection(newOptions && newOptions.projection);
+        // the picture goes by the feed's sound, which is held behind the element for
+        // it (pictureLeadS below), unless the element plays the sound itself
+        this.videoPlayer.xr().soundIsHeld = function () { return !!scope.audioFeed && !scope._feedDegraded; };
+        this.videoPlayer.xr().pictureDue = function (at) { return scope.audioFeed.pictureDueAt(at); };
         console.log(this.videoPlayer);
         console.log(this.videoPlayer.xr());
 
@@ -2215,19 +2223,10 @@ export class HOAST360 {
                 selfFetchAudio: this._feedBackend === 'wasm',
                 renderReady: !!this._irsReady,
                 audioDelayS: this.audioDelayS,
-                // the limiter's look-ahead: the sound reaches the ear that much later
-                graphLatencyS: this._limiterOn ? LIMITER_LOOKAHEAD_S : 0,
-                // the picture is the 360 view's canvas: not the plain video
-                // after a refused WebGL context, not the element in
-                // picture-in-picture, and not a hidden canvas (the rig's flat
-                // view hides it and shows the element)
-                viewOnCanvas: function () {
-                    if (!scope._xrReady || scope._xrFailed || document.pictureInPictureElement) return false;
-                    try {
-                        const r = scope.videoPlayer.xr().renderer;
-                        return !!(r && r.domElement && r.domElement.getClientRects().length);
-                    } catch (e) { return false; }
-                },
+                // what the page's own graph delays the sound by: the binaural filters and the limiter's look-ahead
+                graphLatencyS: FILTER_DELAY_S + (this._limiterOn ? LIMITER_LOOKAHEAD_S : 0),
+                // the 360 view draws the frame that belongs to the sound (pictureDue below)
+                pictureLeadS: function () { const xr = scope._canvasShown(); return xr ? xr.pictureLead() : null; },
                 getElement: function () {
                     try { return scope.videoPlayer.tech({ IWillNotUseThisInPlugins: true }).el(); }
                     catch (e) { return document.querySelector('#hoast360-player video, .video-js video'); }
@@ -2241,6 +2240,21 @@ export class HOAST360 {
             window.__hoastAudioFeed = function () { return scope.audioFeed ? scope.audioFeed.stats() : null; };
         }
         this.audioFeed.attach(mediaPlayer);
+    }
+
+    // The 360 plugin while its canvas is the picture on screen, else null: not
+    // the plain video after a refused WebGL context, not the element in
+    // picture-in-picture, and not a hidden canvas (the rig's flat view hides
+    // it and shows the element).
+    _canvasShown() {
+        if (!this._xrReady || this._xrFailed || document.pictureInPictureElement) return null;
+        try {
+            // an iPhone's picture-in-picture and its own fullscreen player
+            const mode = this.videoPlayer.xr().getVideoEl_().webkitPresentationMode;
+            if (mode && mode !== 'inline') return null;
+            const xr = this.videoPlayer.xr(), r = xr.renderer;
+            return r && r.domElement && r.domElement.getClientRects().length ? xr : null;
+        } catch (e) { return null; }
     }
 
     _onFeedReady(n) {
