@@ -1137,7 +1137,11 @@ export default class SegmentAudioFeed {
             const el = self.getElement();
             if (!el || self._boundEl === el) return;
             self._boundEl = el;
-            self._on(el, 'pause', function () { self._enterPaused(); });
+            // The element stands from here: what the frames said about media
+            // against page time ends with it. Kept over a pause or stall
+            // shorter than PF_MAX_AGE_MS, it put the sound early by the length
+            // of the pause, and held it there for up to 19 s.
+            self._on(el, 'pause', function () { self._pf = null; self._enterPaused(); });
             self._on(el, 'play', function () { self._resume(); });
             self._on(el, 'playing', function () { self._resume(); });
             self._on(el, 'seeking', function () {
@@ -1160,7 +1164,7 @@ export default class SegmentAudioFeed {
                     self._resume();
                 }, 150);
             });
-            self._on(el, 'waiting', function () { self._enterStalled(); });
+            self._on(el, 'waiting', function () { self._pf = null; self._enterStalled(); });
         };
         bindWhenPresent();
         this._on(document, 'visibilitychange', function () { self._pump(); });
@@ -1761,6 +1765,11 @@ export default class SegmentAudioFeed {
     // remembered for _followPicture, and looked at at once.
     _noteJump(el, rebuild) {
         this._move = { t: this._masterTime(el), at: performance.now(), advancedAt: null };
+        // The frames reported so far are of the place left. Chrome says 'playing'
+        // right after 'seeked', before the first frame of the new place is
+        // reported: a run started then took its clock from the old frames, and
+        // up to 0.9 s of sound came from as much as 1.3 s beside the picture.
+        this._pf = null;
         this._followPicture(rebuild);
     }
 
@@ -4620,6 +4629,7 @@ export default class SegmentAudioFeed {
         this.nextT = null;
         this.nextCtx = null;
         this._frontWaitSince = null;   // the next start waits afresh
+        this._pfWaitFrom = null;       // for the frame clock too
         // A fade asked for at the junction of the run that is gone (a hole
         // jumped, a drift step) is not this one's: left set, it faded the
         // second node of the next run in from silence against the first
