@@ -65,14 +65,16 @@ function decodes(b64) {
         const timer = setTimeout(() => finish(false), 8000);
         try {
             const ctx = new Ctx(1, 1, 48000);
-            // Callback form, not the promise form: Safari was late to support
-            // the promise form, and the callback form works everywhere. Also
-            // avoids an unhandled rejection on the failure path.
-            ctx.decodeAudioData(
+            // Callback form, since Safari was late to support the promise form.
+            // Where a promise is returned it rejects as well as calling the
+            // error callback, so it is handled too: left alone, every page
+            // load in Safari logs an unhandled rejection.
+            const decoded = ctx.decodeAudioData(
                 base64ToArrayBuffer(b64),
                 () => { clearTimeout(timer); finish(true); },
                 () => { clearTimeout(timer); finish(false); }
             );
+            if (decoded) decoded.catch(() => {});
         } catch (e) {
             clearTimeout(timer);
             finish(false);
