@@ -69,7 +69,7 @@ export default class FrameRing {
         this.passing = !!seeking && this.landing;
         const last = this.newest();
         if (last && Math.abs(media - last.media) * 1000 < MIN_APART_MS) return -1;
-        const slot = this._free(at);
+        const slot = this._free(media, at);
         if (slot < 0) return -1;
         this.slots[slot] = { media: media, at: at };
         this.order.push(slot);
@@ -77,15 +77,22 @@ export default class FrameRing {
     }
 
     // An unused slot, or the oldest frame's once the one after it is on for
-    // everything still due, or a new one; -1 while there is none to give. By the
-    // time a frame came and not by its media time, which starts again when a
-    // clip loops.
-    _free(at) {
+    // everything still due, or a new one; -1 while there is none to give. The
+    // media times say when that is: frames that come late, as when a clip opens,
+    // come close together in page time, and by that alone each would get a slot
+    // that is never needed again. Where a clip loops the media time starts again
+    // and the page times say it.
+    /**
+     * @param {number} media
+     * @param {number} at
+     */
+    _free(media, at) {
         for (let i = 0; i < this.slots.length; i++) if (this.order.indexOf(i) < 0) return i;
         const full = this.order.length >= MAX_SLOTS;
+        const second = this.order.length > 1 ? this.slots[this.order[1]] : null;
+        const over = second && (media - second.media >= LEAD_S - 1e-6 || at - second.at >= LEAD_S * 1000);
         // the frame on the screen stays, also when a last one comes after a pause
-        if (this.order[0] !== this.shown && (full || (this.order.length > 1 && this.slots[this.order[1]].at <= at - LEAD_S * 1000)))
-            return /** @type {number} */ (this.order.shift());
+        if (this.order[0] !== this.shown && (full || over)) return /** @type {number} */ (this.order.shift());
         return full ? -1 : this.slots.length;
     }
 

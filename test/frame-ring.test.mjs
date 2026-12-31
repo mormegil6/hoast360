@@ -67,6 +67,16 @@ for (const [fps, hz, even] of [[30, 60, [2]], [30, 120, [4]], [60, 120, [2]], [2
         assert.ok(uneven(p.holds, even) <= 6, `${uneven(p.holds, even)} of ${p.holds.length} frames out of pace`);
     });
 
+test('frames that come late and close together at the start take no textures of their own', () => {
+    // media and page times of a ZenFone 9 opening a 7680x3840 clip, then every second frame in a burst
+    const start = [[100, 9756], [200, 9789], [233, 9806], [300, 9881], [333, 9923], [367, 9939], [400, 9973], [433, 10006], [467, 10040], [500, 10073]];
+    const r = new FrameRing(); start.forEach(([m, at]) => { r.pick(at, 8.3, { media: (m - LEAD + 40) / 1000, at: 0 }); r.store(m / 1000, at); });
+    assert.equal(r.slots.length, 5);
+    for (let i = 0; i < 12; i++) { const m = 533.3 + i * 33.3, at = 10300 + i * 8.3; r.pick(at, 8.3, { media: (m - LEAD + 40) / 1000, at: 0 }); r.store(m / 1000, at); }
+    assert.equal(r.slots.length, 5);
+    assert.equal(bySound(r, 0.82), 0.7997);                             // the oldest still due is there
+});
+
 test('paused: the picture stays, a late frame after the pause does not move it, and it plays on from there', () => {
     const r = new FrameRing(); fill(r, 5, 25);                       // 0 to 0.16 s, the last at 1160 ms
     assert.equal(byPage(r, 1165 - LEAD, 1165), 0.04);
