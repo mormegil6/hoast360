@@ -51,9 +51,8 @@ const defaults = {};
 const PANEL_MS = 8;
 // From the drawing to the presentation while nothing has been measured: what
 // Chrome on Android starts with, and what a photodiode saw on an iPhone XS in
-// Safari, which does not report it (its sound 3 ms after the picture then, over
-// 21 minutes, 2026-12-31).
-const PATH_MS = PresentationDelay.supported() ? 50 : 44;
+// Safari, which does not report it (2026-12-31 and 2027-01-01).
+const PATH_MS = PresentationDelay.supported() ? 50 : 34;
 
 class Xr extends Plugin {
 
