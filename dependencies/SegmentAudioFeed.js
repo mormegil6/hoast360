@@ -181,6 +181,8 @@ const PF_SANE_MS = 1000;
 // Firefox makes up its time differently (the next refresh, nsRefreshDriver::
 // RunVideoFrameCallbacks), so this is not for it: with it, its flat view was
 // 20 ms late on the Zenfone (studies/av-offset, zfffb, 2027-01-01).
+// To be removed when Chromium 597427358 is fixed, or the lag counts twice
+// (TEMPORARY-FIXES.md).
 const DISPLAY_LAG_S = (typeof navigator !== 'undefined' && /Android.*Chrome\//.test(navigator.userAgent)) ? 0.027 : 0;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // The page's sound delay is held to this either way. The measured gaps

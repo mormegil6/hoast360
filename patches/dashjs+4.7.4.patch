@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..fa02853 100644
+index 4ecc55a..6e8da20 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -3903,6 +3903,9 @@ function Settings() {
@@ -182,7 +182,7 @@ index 4ecc55a..fa02853 100644
      }
  
      manifestModel.setValue(manifest);
-@@ -16703,14 +16768,31 @@ function ManifestUpdater() {
+@@ -16703,14 +16768,32 @@ function ManifestUpdater() {
    function onManifestLoaded(e) {
      if (!e.error) {
        update(e.manifest);
@@ -208,7 +208,8 @@ index 4ecc55a..fa02853 100644
 +    // scheduleWhilePaused is off). Upstream waits a whole update period from here, however old the
 +    // manifest is: after 35 s on the page the segments at the live delay are not in it, and picture and
 +    // sound came 2 to 2.7 s after Play. Count the period from when the manifest was loaded, so that one
-+    // that is due is loaded at once.
++    // that is due is loaded at once. Development has the same wait; dash.js pull request #5186
++    // changes this code. When to drop each hunk: TEMPORARY-FIXES.md.
      isPaused = false;
 -    startManifestRefreshTimer();
 +    var manifest = manifestModel.getValue();
@@ -217,7 +218,7 @@ index 4ecc55a..fa02853 100644
    }
  
    function onPlaybackPaused() {
-@@ -22121,6 +22203,8 @@ function StreamProcessor(config) {
+@@ -22121,6 +22204,8 @@ function StreamProcessor(config) {
        priority: _core_EventBus__WEBPACK_IMPORTED_MODULE_10__["default"].EVENT_PRIORITY_HIGH
      }); // High priority to be notified before Stream
  
@@ -226,7 +227,7 @@ index 4ecc55a..fa02853 100644
      eventBus.on(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].INIT_FRAGMENT_NEEDED, _onInitFragmentNeeded, instance);
      eventBus.on(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].MEDIA_FRAGMENT_NEEDED, _onMediaFragmentNeeded, instance);
      eventBus.on(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].INIT_FRAGMENT_LOADED, _onInitFragmentLoaded, instance);
-@@ -22144,6 +22228,10 @@ function StreamProcessor(config) {
+@@ -22144,6 +22229,10 @@ function StreamProcessor(config) {
        streamInfo: streamInfo,
        timelineConverter: timelineConverter,
        dashConstants: _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_1__["default"],
@@ -237,7 +238,7 @@ index 4ecc55a..fa02853 100644
        segmentBaseController: config.segmentBaseController,
        type: type
      });
-@@ -22265,6 +22353,7 @@ function StreamProcessor(config) {
+@@ -22265,6 +22354,7 @@ function StreamProcessor(config) {
      }
  
      eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].DATA_UPDATE_COMPLETED, _onDataUpdateCompleted, instance);
@@ -245,7 +246,7 @@ index 4ecc55a..fa02853 100644
      eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].INIT_FRAGMENT_NEEDED, _onInitFragmentNeeded, instance);
      eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].MEDIA_FRAGMENT_NEEDED, _onMediaFragmentNeeded, instance);
      eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_11__["default"].INIT_FRAGMENT_LOADED, _onInitFragmentLoaded, instance);
-@@ -22592,7 +22681,8 @@ function StreamProcessor(config) {
+@@ -22592,7 +22682,8 @@ function StreamProcessor(config) {
  
  
    function _noValidRequest() {
@@ -255,7 +256,7 @@ index 4ecc55a..fa02853 100644
    }
  
    function _onDataUpdateCompleted(e) {
-@@ -22603,6 +22693,12 @@ function StreamProcessor(config) {
+@@ -22603,6 +22694,12 @@ function StreamProcessor(config) {
      }
    }
  
@@ -268,7 +269,7 @@ index 4ecc55a..fa02853 100644
    function _onBufferLevelStateChanged(e) {
      dashMetrics.addBufferState(type, e.state, scheduleController.getBufferTarget());
  
-@@ -22943,6 +23039,13 @@ function StreamProcessor(config) {
+@@ -22943,6 +23040,13 @@ function StreamProcessor(config) {
    function updateStreamInfo(newStreamInfo) {
      streamInfo = newStreamInfo;
  
@@ -282,7 +283,7 @@ index 4ecc55a..fa02853 100644
      if (!isBufferingCompleted()) {
        return bufferController.updateAppendWindow();
      }
-@@ -28049,6 +28152,17 @@ function GapController() {
+@@ -28049,6 +28153,17 @@ function GapController() {
      gapHandlerInterval = null;
      lastGapJumpPosition = NaN;
      wallclockTicked = 0;
@@ -300,7 +301,7 @@ index 4ecc55a..fa02853 100644
      jumpTimeoutHandler = null;
      trackSwitchByMediaType = {};
    }
-@@ -28358,9 +28472,21 @@ function GapController() {
+@@ -28358,9 +28473,21 @@ function GapController() {
  
          var timeToWait = !isDynamic ? 0 : Math.max(0, timeUntilGapEnd - GAP_JUMP_WAITING_TIME_OFFSET) * 1000;
          jumpTimeoutHandler = window.setTimeout(function () {
@@ -323,7 +324,7 @@ index 4ecc55a..fa02853 100644
          }, timeToWait);
        }
  
-@@ -29122,15 +29248,25 @@ function MediaSourceController() {
+@@ -29122,15 +29249,25 @@ function MediaSourceController() {
      var hasMediaSource = ('MediaSource' in window);
      var hasManagedMediaSource = ('ManagedMediaSource' in window);
  
@@ -354,7 +355,7 @@ index 4ecc55a..fa02853 100644
      } else if (hasWebKit) {
        mediaSource = new WebKitMediaSource();
        logger.info("Created WebkitMediaSource");
-@@ -29141,10 +29277,17 @@ function MediaSourceController() {
+@@ -29141,10 +29278,17 @@ function MediaSourceController() {
  
    function attachMediaSource(videoModel) {
      var objectURL = window.URL.createObjectURL(mediaSource);
@@ -373,7 +374,7 @@ index 4ecc55a..fa02853 100644
        mediaSource.addEventListener('startstreaming', function () {
          eventBus.trigger(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_3__["default"].MANAGED_MEDIA_SOURCE_START_STREAMING);
        });
-@@ -29162,7 +29305,8 @@ function MediaSourceController() {
+@@ -29162,7 +29306,8 @@ function MediaSourceController() {
  
    function setDuration(value) {
      if (!mediaSource || mediaSource.readyState !== 'open') return;
@@ -383,7 +384,7 @@ index 4ecc55a..fa02853 100644
      if (mediaSource.duration === value) return;
  
      if (value === Infinity && !settings.get().streaming.buffer.mediaSourceDurationInfinity) {
-@@ -29170,6 +29314,14 @@ function MediaSourceController() {
+@@ -29170,6 +29315,14 @@ function MediaSourceController() {
      }
  
      if (!isBufferUpdating(mediaSource)) {
@@ -398,7 +399,7 @@ index 4ecc55a..fa02853 100644
        logger.info('Set MediaSource duration:' + value);
        mediaSource.duration = value;
      } else {
-@@ -29177,6 +29329,25 @@ function MediaSourceController() {
+@@ -29177,6 +29330,25 @@ function MediaSourceController() {
      }
    }
  
@@ -424,7 +425,7 @@ index 4ecc55a..fa02853 100644
    function setSeekable(start, end) {
      if (mediaSource && typeof mediaSource.setLiveSeekableRange === 'function' && typeof mediaSource.clearLiveSeekableRange === 'function' && mediaSource.readyState === 'open' && start >= 0 && start < end) {
        mediaSource.clearLiveSeekableRange();
-@@ -29184,6 +29355,12 @@ function MediaSourceController() {
+@@ -29184,6 +29356,12 @@ function MediaSourceController() {
      }
    }
  
@@ -437,7 +438,7 @@ index 4ecc55a..fa02853 100644
    function signalEndOfStream(source) {
      if (!source || source.readyState !== 'open') {
        return;
-@@ -29234,6 +29411,7 @@ function MediaSourceController() {
+@@ -29234,6 +29412,7 @@ function MediaSourceController() {
  
    instance = {
      attachMediaSource: attachMediaSource,
@@ -445,7 +446,7 @@ index 4ecc55a..fa02853 100644
      createMediaSource: createMediaSource,
      detachMediaSource: detachMediaSource,
      setConfig: setConfig,
-@@ -29391,6 +29569,22 @@ function PlaybackController() {
+@@ -29391,6 +29570,22 @@ function PlaybackController() {
        play();
      }
    }
@@ -468,7 +469,7 @@ index 4ecc55a..fa02853 100644
    /**
     * Returns stalled state
     * @return {boolean}
-@@ -30138,7 +30332,14 @@ function PlaybackController() {
+@@ -30138,7 +30333,14 @@ function PlaybackController() {
  
  
    function _onStreamsComposed() {
@@ -484,7 +485,7 @@ index 4ecc55a..fa02853 100644
    }
  
    function _checkEnableLowLatency(mediaInfo) {
-@@ -30210,6 +30411,7 @@ function PlaybackController() {
+@@ -30210,6 +30412,7 @@ function PlaybackController() {
      play: play,
      isPaused: isPaused,
      isStalled: isStalled,
@@ -492,7 +493,7 @@ index 4ecc55a..fa02853 100644
      pause: pause,
      isSeeking: isSeeking,
      getStreamEndTime: getStreamEndTime,
-@@ -30298,7 +30500,7 @@ function ScheduleController(config) {
+@@ -30298,7 +30501,7 @@ function ScheduleController(config) {
    var bufferController = config.bufferController;
    var representationController = config.representationController;
    var settings = config.settings;
@@ -501,7 +502,7 @@ index 4ecc55a..fa02853 100644
  
    function setup() {
      logger = (0,_core_Debug__WEBPACK_IMPORTED_MODULE_5__["default"])(context).getInstance().getLogger(instance);
-@@ -30332,7 +30534,7 @@ function ScheduleController(config) {
+@@ -30332,7 +30535,7 @@ function ScheduleController(config) {
      return streamInfo.id;
    }
  
@@ -510,7 +511,7 @@ index 4ecc55a..fa02853 100644
      //return if both buffering and playback have ended
      if (bufferController.getIsBufferingCompleted()) {
        return;
-@@ -30341,9 +30543,19 @@ function ScheduleController(config) {
+@@ -30341,9 +30544,20 @@ function ScheduleController(config) {
      clearScheduleTimer();
      var timeoutValue = !isNaN(value) ? value : 0;
      scheduleTimeout = setTimeout(schedule, timeoutValue);
@@ -520,6 +521,7 @@ index 4ecc55a..fa02853 100644
 +  // HOAST360 patch: the timer runs because no segment could be found, or because the request fell into a
 +  // manifest update. Upstream lets it run out (500 ms) also when the update is over before that. Anything else that stops or starts
 +  // the timer clears the flag, so this cannot start a request that something else has stopped.
++  // Development has the same wait; drop this once a release requests as soon as the update is over.
 +  function retryAfterManifestUpdate() {
 +    if (waitsForManifest) startScheduleTimer(0);
    }
@@ -530,7 +532,7 @@ index 4ecc55a..fa02853 100644
      if (scheduleTimeout) {
        clearTimeout(scheduleTimeout);
        scheduleTimeout = null;
-@@ -30368,6 +30580,8 @@ function ScheduleController(config) {
+@@ -30368,6 +30582,8 @@ function ScheduleController(config) {
  
  
    function schedule() {
@@ -539,7 +541,7 @@ index 4ecc55a..fa02853 100644
      try {
        // Check if we are supposed to stop scheduling
        if (_shouldClearScheduleTimer()) {
-@@ -30453,7 +30667,20 @@ function ScheduleController(config) {
+@@ -30453,7 +30669,20 @@ function ScheduleController(config) {
  
    function _shouldScheduleNextRequest() {
      try {
@@ -561,7 +563,7 @@ index 4ecc55a..fa02853 100644
          return false;
        }
  
-@@ -30709,6 +30936,7 @@ function ScheduleController(config) {
+@@ -30709,6 +30938,7 @@ function ScheduleController(config) {
      setSwitchTrack: setSwitchTrack,
      getSwitchTrack: getSwitchTrack,
      startScheduleTimer: startScheduleTimer,
@@ -569,7 +571,7 @@ index 4ecc55a..fa02853 100644
      clearScheduleTimer: clearScheduleTimer,
      reset: reset,
      getBufferTarget: getBufferTarget,
-@@ -30816,7 +31044,7 @@ var DVR_WAITING_OFFSET = 2;
+@@ -30816,7 +31046,7 @@ var DVR_WAITING_OFFSET = 2;
  function StreamController() {
    var context = this.context;
    var eventBus = (0,_core_EventBus__WEBPACK_IMPORTED_MODULE_4__["default"])(context).getInstance();
@@ -578,7 +580,7 @@ index 4ecc55a..fa02853 100644
  
    function setup() {
      logger = (0,_core_Debug__WEBPACK_IMPORTED_MODULE_8__["default"])(context).getInstance().getLogger(instance);
-@@ -30885,6 +31113,7 @@ function StreamController() {
+@@ -30885,6 +31115,7 @@ function StreamController() {
      eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].MANIFEST_VALIDITY_CHANGED, _onManifestValidityChanged, instance);
      eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].BUFFER_LEVEL_UPDATED, _onBufferLevelUpdated, instance);
      eventBus.on(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].QUALITY_CHANGE_REQUESTED, _onQualityChanged, instance);
@@ -586,7 +588,7 @@ index 4ecc55a..fa02853 100644
  
      if (_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED) {
        eventBus.on(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED, _onKeySessionUpdated, instance);
-@@ -30909,6 +31138,7 @@ function StreamController() {
+@@ -30909,6 +31140,7 @@ function StreamController() {
      eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].MANIFEST_VALIDITY_CHANGED, _onManifestValidityChanged, instance);
      eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].BUFFER_LEVEL_UPDATED, _onBufferLevelUpdated, instance);
      eventBus.off(_MediaPlayerEvents__WEBPACK_IMPORTED_MODULE_10__["default"].QUALITY_CHANGE_REQUESTED, _onQualityChanged, instance);
@@ -594,7 +596,7 @@ index 4ecc55a..fa02853 100644
  
      if (_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED) {
        eventBus.off(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].KEY_SESSION_UPDATED, _onKeySessionUpdated, instance);
-@@ -31026,7 +31256,10 @@ function StreamController() {
+@@ -31026,7 +31258,10 @@ function StreamController() {
            }
          });
        }).then(function () {
@@ -606,7 +608,7 @@ index 4ecc55a..fa02853 100644
  
          _checkIfPrebufferingCanStart();
        })["catch"](function (e) {
-@@ -31038,6 +31271,41 @@ function StreamController() {
+@@ -31038,6 +31273,41 @@ function StreamController() {
        reset();
      }
    }
@@ -648,7 +650,7 @@ index 4ecc55a..fa02853 100644
    /**
     * Called for each stream when composition is performed. Either a new instance of Stream is created or the existing one is updated.
     * @param {object} streamInfo
-@@ -31178,11 +31446,14 @@ function StreamController() {
+@@ -31178,11 +31448,14 @@ function StreamController() {
     * @param {object} stream
     * @param {object} previousStream
     * @param {number} seekTime
@@ -663,7 +665,7 @@ index 4ecc55a..fa02853 100644
      try {
        if (isStreamSwitchingInProgress || !stream || previousStream === stream && stream.getIsActive()) {
          return;
-@@ -31197,7 +31468,7 @@ function StreamController() {
+@@ -31197,7 +31470,7 @@ function StreamController() {
        activeStream = stream;
  
        if (previousStream) {
@@ -672,7 +674,7 @@ index 4ecc55a..fa02853 100644
          previousStream.deactivate(keepBuffers);
        } // Determine seek time when switching to new period
        // - seek at given seek time
-@@ -31265,6 +31536,8 @@ function StreamController() {
+@@ -31265,6 +31538,8 @@ function StreamController() {
        mediaSource.addEventListener('sourceopen', _onMediaSourceOpen, false);
        mediaSource.addEventListener('webkitsourceopen', _onMediaSourceOpen, false);
        sourceUrl = mediaSourceController.attachMediaSource(videoModel);
@@ -681,13 +683,14 @@ index 4ecc55a..fa02853 100644
        logger.debug('MediaSource attached to element.  Waiting on open...');
      }
  
-@@ -31708,6 +31981,13 @@ function StreamController() {
+@@ -31708,6 +31983,14 @@ function StreamController() {
    function _startPlaybackEndedTimerInterval() {
      if (!playbackEndedTimerInterval) {
        playbackEndedTimerInterval = setInterval(function () {
 +        // HOAST360 patch: an element with the loop attribute does not end, it starts again by itself once
 +        // it reaches its own end. That is often some ms after the end of the last Period (the last audio
 +        // packet is longer), and when this check fell in between, the clip was paused there for good.
++        // Development has the same check; drop this once a release leaves a looping element alone.
 +        var element = videoModel.getElement();
 +
 +        if (element && element.loop && getActiveStreamInfo().isLast) return;
@@ -695,7 +698,7 @@ index 4ecc55a..fa02853 100644
          if (!isStreamSwitchingInProgress && playbackController.getTimeToStreamEnd() <= 0 && !playbackController.isSeeking()) {
            eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].PLAYBACK_ENDED, {
              'isLast': getActiveStreamInfo().isLast
-@@ -32261,7 +32541,33 @@ function StreamController() {
+@@ -32261,7 +32544,33 @@ function StreamController() {
  
    function _handleMediaErrorDecode() {
      logger.warn('A MEDIA_ERR_DECODE occured: Resetting the MediaSource');
@@ -730,7 +733,7 @@ index 4ecc55a..fa02853 100644
  
      activeStream.deactivate(false); // Reset MSE
  
-@@ -32269,6 +32575,29 @@ function StreamController() {
+@@ -32269,6 +32578,29 @@ function StreamController() {
  
      _openMediaSource(time, false, false);
    }
@@ -760,7 +763,7 @@ index 4ecc55a..fa02853 100644
  
    function getActiveStreamInfo() {
      return activeStream ? activeStream.getStreamInfo() : null;
-@@ -32415,6 +32744,7 @@ function StreamController() {
+@@ -32415,6 +32747,7 @@ function StreamController() {
      isPaused = false;
      autoPlay = true;
      playbackEndedTimerInterval = null;
@@ -768,7 +771,7 @@ index 4ecc55a..fa02853 100644
      firstLicenseIsFetched = false;
      supportsChangeType = false;
      preloadingStreams = [];
-@@ -52826,6 +53156,14 @@ function TextSourceBuffer(config) {
+@@ -52826,6 +53159,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -783,7 +786,7 @@ index 4ecc55a..fa02853 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55320,19 @@ function BoxParser() {
+@@ -54982,6 +55323,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');

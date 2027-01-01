@@ -52,7 +52,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf99';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf100';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -113,17 +113,17 @@ const FILTER_DELAY_S = 128 / 44100;
 // M159). This was first misread as a ~2 s delay on any Web Audio tap of an
 // MSE-fed element. The segment-audio feed places the audio by whatever part of
 // that edit the engine does not apply, as measured by EmptyEditProbe
-// (SegmentAudioFeed). Until rf97 Firefox was left out. Every browser takes
-// it now: only a sound the player schedules itself can be held for the 360
-// view's picture (FrameRing.js), and without that Firefox, which honours the
-// edit list, had the sound 49 ms early there (studies/av-offset, ffbi,
-// 2027-01-01). An engine whose own decoder fails the multichannel probe in
-// initialize(), as Safari's does, decodes with WASM.
+// (SegmentAudioFeed). Firefox honours the edit list and takes the feed all the
+// same: only a sound the player schedules itself can be held for the 360
+// view's picture (FrameRing.js), and without that it was 49 ms early there
+// (studies/av-offset, ffbi, 2027-01-01). An engine whose own decoder fails the
+// multichannel probe in initialize(), as Safari's does, decodes with WASM.
 // UA-only test: Firefox and WebKit Safari never carry "Chrome/", while every
 // Chromium build (Chrome, Brave, Edge, HeadlessChrome) does. window.chrome is
 // deliberately NOT required: headless Chromium omits it and would silently
 // fall back to the legacy path in test harnesses.
 const IS_CHROMIUM = typeof navigator !== 'undefined' && /Chrome\//.test(navigator.userAgent);
+const IS_FIREFOX = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
 
 // An on/off item the page adds to the settings menu (the cog), above the
 // picture qualities: addSettingsToggle(). A menuitemcheckbox, so screen
@@ -1708,9 +1708,18 @@ export class HOAST360 {
             // re-measured since. So in feed mode the element is silenced by
             // pinning muted instead, re-asserted against UI writes; the feed
             // audio level follows the volume slider via masterGain.
-            // ?capture restores the captured variant for A/B measurement.
+            // FIREFOX IS CAPTURED, at zero gain. The native backend needs the
+            // programme on the element, so the element cannot carry the silent
+            // track there, and it may not be heard. Muted, it gets no media
+            // control in Firefox, and it runs on a clock of its own: in the
+            // background on a OnePlus 5T, where the sound gets too little
+            // processor time, the picture was 6 s ahead of it after 38 s.
+            // Captured, the element follows the context's clock and the two
+            // stay together (2027-01-02).
+            // ?capture captures the element in every browser, ?capture=0 in none.
+            const capture = new URLSearchParams(window.location.search).get('capture');
             this._noCapture = this._useSegmentFeed
-                && !new URLSearchParams(window.location.search).has('capture');
+                && (capture === null ? !(IS_FIREFOX && this._feedBackend === 'native') : capture === '0');
 
             if (!this._noCapture) {
                 if (!this.sourceNode)
@@ -2497,13 +2506,11 @@ export class HOAST360 {
         loader_filters.load();
 
         this.masterGain = this.context.createGain();
-        // FROM THE UI STATE, NOT 1.0. _uiMuted and _uiVolume are live from the
-        // moment the control bar is wired, which is before the first segment
-        // decodes, so a viewer who muted or moved the slider during start-up
-        // used to get full-scale audio anyway until the next volumechange.
-        this.masterGain.gain.value = this._uiMuted
-            ? 0
-            : (typeof this._uiVolume === 'number' ? this._uiVolume : 1.0);
+        // FROM THE UI STATE, NOT 1.0. The graph is built when the first segment
+        // has been decoded, and the volumechange handler below is added only
+        // then, so what the viewer set during start-up is read from the player
+        // here. Its muted() and volume() are the viewer's on every path.
+        this.masterGain.gain.value = this.videoPlayer.muted() ? 0 : this.videoPlayer.volume();
         // RAMPED, never assigned. Writing .gain.value steps the gain within a
         // single sample, which is a click whenever audio is already flowing -
         // audible at startup as a pop just before playback, because the UI-mute

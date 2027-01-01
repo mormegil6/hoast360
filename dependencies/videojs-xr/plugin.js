@@ -51,20 +51,23 @@ const defaults = {};
 const PANEL_MS = 8;
 // From the drawing to the presentation while nothing has been measured: what
 // Chrome on Android starts with, and what a photodiode saw on an iPhone XS in
-// Safari, which does not report it (2026-12-31 and 2027-01-01).
+// Safari, which does not report it (2026-12-31 and 2027-01-01). A browser that
+// begins to report it is measured without a change here (TEMPORARY-FIXES.md).
 const PATH_MS = PresentationDelay.supported() ? 50 : 34;
 // Firefox on Android, which reports nothing either, takes a number of refreshes:
 // it composites at the next one (CompositorVsyncScheduler), Android takes the
 // result at the one after and shows it at the third. A photodiode saw 29 ms at
 // 120 Hz and 62 at 60 on a ZenFone 9, and 59 at 60 on a OnePlus 5T, and on some
 // flashes one refresh more, when a frame too many waits in Android's queue;
-// no page can tell which (2027-01-01).
+// no page can tell which (2027-01-01). Not used once Firefox reports the time
+// (TEMPORARY-FIXES.md).
 const PATH_REFRESHES = typeof navigator !== 'undefined' && /Android.*Firefox\//.test(navigator.userAgent) ? 3 : 0;
 // Firefox names some frames one refresh before they are on, and until then a
 // copy of the element still gives the picture before: with all 390 frames named
 // so and none of 1097 others, in Firefox 163 with numbered frames. The callback
 // looks as far as the next refresh (HTMLVideoElement::WillFireVideoFrameCallbacks),
-// the copy only as far as now (HTMLMediaElement::GetCurrentImage).
+// the copy only as far as now (HTMLMediaElement::GetCurrentImage). To be removed
+// when a Firefox release gives the reported frame (TEMPORARY-FIXES.md).
 const COPIES_LAG = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
 
 class Xr extends Plugin {
