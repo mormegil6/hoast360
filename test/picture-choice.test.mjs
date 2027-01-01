@@ -76,3 +76,36 @@ test('two seeks in quick succession: nothing of the first place is left', () => 
     v.seek(70, () => { v.frame(50.033); v.draw(20); }); v.play(70, 500);
     assert.ok(v.drawn >= 70 && v.x.frames_.order.every((s) => v.x.frames_.slots[s].media >= 70));
 });
+
+// Firefox: a frame is named one refresh before it is on, and the element gives
+// the picture before it until then; others are named once they are on.
+test('a frame named before it is on is copied when it is', () => {
+    const v = new View(); v.x.copiesLag_ = true;
+    for (let i = 0; i < 60; i++) {
+        const media = i / 30, ahead = i % 4 === 1;
+        const name = () => v.x.frameCame_(v.t, { mediaTime: media, presentationTime: v.t, expectedDisplayTime: v.t + (ahead ? REFRESH : 0) });
+        if (ahead) { name(); v.draw(REFRESH - 0.01); v.el.picture = media; v.draw(REFRESH - 0.01); }
+        else { v.el.picture = media; name(); v.draw(2 * REFRESH - 0.01); }
+        v.x.frames_.order.forEach((s) => assert.equal(v.x.frameTextures_[s].shows, v.x.frames_.slots[s].media));
+    }
+});
+
+test('a frame named just before a seek is not shown after it', () => {
+    const v = new View().play(9, 1000); v.x.copiesLag_ = true;
+    v.x.frameCame_(v.t, { mediaTime: 10, presentationTime: v.t, expectedDisplayTime: v.t + REFRESH });
+    v.seek(50, () => { v.draw(2 * REFRESH); }); v.frame(50); v.draw(100);
+    assert.equal(v.drawn, 50);
+    assert.ok(v.x.frames_.order.every((s) => v.x.frames_.slots[s].media >= 50));
+});
+
+// Firefox on Android reports no presentation time, and its path to the screen
+// is three refreshes, whatever they last.
+test('where the path is a number of refreshes, it follows the screen\'s rate', () => {
+    for (const refresh of [1000 / 60, 1000 / 120]) {
+        const v = new View(), due = []; v.x.pathRefreshes_ = 3; v.x.presentationDelay_.seconds = () => null;
+        v.x.pictureDue = (seen) => { due.push(seen - v.t); return null; };
+        for (let i = 0; i < 40; i++) { v.x.chooseFrame_(v.t); v.t += refresh; }
+        assert.ok(Math.abs(due[due.length - 1] - (3.5 * refresh + 8)) < 0.01, `${due[due.length - 1]} ms at ${refresh}`);
+        assert.ok(Math.abs(due[0] - (34 + 8)) < 0.01, 'the fixed value until the rate is known');
+    }
+});

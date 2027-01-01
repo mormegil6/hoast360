@@ -53,6 +53,19 @@ const PANEL_MS = 8;
 // Chrome on Android starts with, and what a photodiode saw on an iPhone XS in
 // Safari, which does not report it (2026-12-31 and 2027-01-01).
 const PATH_MS = PresentationDelay.supported() ? 50 : 34;
+// Firefox on Android, which reports nothing either, takes a number of refreshes:
+// it composites at the next one (CompositorVsyncScheduler), Android takes the
+// result at the one after and shows it at the third. A photodiode saw 29 ms at
+// 120 Hz and 62 at 60 on a ZenFone 9, and 59 at 60 on a OnePlus 5T, and on some
+// flashes one refresh more, when a frame too many waits in Android's queue;
+// no page can tell which (2027-01-01).
+const PATH_REFRESHES = typeof navigator !== 'undefined' && /Android.*Firefox\//.test(navigator.userAgent) ? 3 : 0;
+// Firefox names some frames one refresh before they are on, and until then a
+// copy of the element still gives the picture before: with all 390 frames named
+// so and none of 1097 others, in Firefox 163 with numbered frames. The callback
+// looks as far as the next refresh (HTMLVideoElement::WillFireVideoFrameCallbacks),
+// the copy only as far as now (HTMLMediaElement::GetCurrentImage).
+const COPIES_LAG = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
 
 class Xr extends Plugin {
 
@@ -281,7 +294,7 @@ class Xr extends Plugin {
                     const frameCame = (now, metadata) => {
                         if (this.getVideoEl_() !== vEl) return;
                         vEl.requestVideoFrameCallback(frameCame);
-                        if (this.initialized_) this.storeFrame_(now, metadata);
+                        if (this.initialized_) this.frameCame_(now, metadata);
                     };
                     vEl.requestVideoFrameCallback(frameCame);
                     vEl.addEventListener('seeking', () => { if (this.getVideoEl_() === vEl) this.seeking_(); });
@@ -334,13 +347,37 @@ class Xr extends Plugin {
     // A hidden page draws nothing and is told of no frames, while the clip may
     // play on: the frames waiting are then of a place long left.
     handleHidden_() {
-        if (this.initialized_ && !this.canvasShown_()) this.frames_.clear();
+        if (this.initialized_ && !this.canvasShown_()) this.dropFrames_();
+    }
+
+    dropFrames_() {
+        this.frames_.clear();
+        this.named_ = null;
+    }
+
+    // The element names a new frame: copied at once, or where its picture
+    // cannot be had before the frame is on (COPIES_LAG), as soon as it is.
+    frameCame_(now, metadata) {
+        if (this.copiesLag_ && metadata.expectedDisplayTime > metadata.presentationTime) {
+            this.takeNamed_(now);
+            this.named_ = { now: now, metadata: metadata };
+        } else {
+            this.named_ = null;       // the element shows this one already
+            this.storeFrame_(now, metadata);
+        }
+    }
+
+    takeNamed_(now) {
+        const f = this.named_;
+        if (!f || now < f.metadata.expectedDisplayTime - 1) return;      // the clocks are rounded to 1 ms
+        this.named_ = null;
+        this.storeFrame_(f.now, f.metadata);
     }
 
     // Copies the element's new frame into a texture of its own.
     storeFrame_(now, metadata, provisional) {
         this.standing_ = false;
-        if (!this.canvasShown_()) { this.frames_.clear(); return; }
+        if (!this.canvasShown_()) { this.dropFrames_(); return; }
         // Safari gives the frame's time on another clock (WebKit bug 336220): the callback's own then
         const edt = metadata.expectedDisplayTime;
         const slot = this.frames_.store(metadata.mediaTime, Math.abs(edt - now) < 1000 ? edt : now, provisional || this.getVideoEl_().seeking);
@@ -356,12 +393,13 @@ class Xr extends Plugin {
     // sound still to come.
     seeking_() {
         const el = this.getVideoEl_(), last = this.initialized_ ? this.frames_.newest() : null;
-        if (last && !(el.loop && !el.paused && el.currentTime < 0.5 && el.duration - last.media < 0.5)) this.frames_.clear();
+        if (last && !(el.loop && !el.paused && el.currentTime < 0.5 && el.duration - last.media < 0.5)) this.dropFrames_();
     }
 
     // Puts the frame on the screens that is due when a drawing begun at page
     // time `at` is seen.
     chooseFrame_(at) {
+        this.takeNamed_(at);
         const passed = this.lastDrawnAt_ === null ? 0 : at - this.lastDrawnAt_;
         if (this.lastDrawnAt_ !== null) this.refreshes_ = this.refreshes_.concat(passed).slice(-31);
         this.lastDrawnAt_ = at;
@@ -377,8 +415,9 @@ class Xr extends Plugin {
         if (this.standing_ && !el.ended) slot = this.frames_.hold(passed);
         else {
             const path = this.xrActive ? null : this.presentationDelay_.seconds();
+            const pathMs = path === null ? (this.pathRefreshes_ * refresh || PATH_MS) : path * 1000;
             // the middle of the refresh the drawing is on the screen for
-            const seen = at + (path === null ? PATH_MS : path * 1000) + PANEL_MS + refresh / 2;
+            const seen = at + pathMs + PANEL_MS + refresh / 2;
             const held = !!this.soundIsHeld && this.soundIsHeld();
             slot = this.frames_.pick(at, refresh, { media: held ? this.pictureDue(seen) : null, at: seen - (held ? LEAD_S * 1000 : 0) });
         }
@@ -458,6 +497,9 @@ class Xr extends Plugin {
         // where the browser does not announce its frames
         this.videoTexture = this.videoTexture_(THREE.VideoTexture);
         this.frames_ = new FrameRing();
+        this.named_ = null;
+        this.copiesLag_ = COPIES_LAG;
+        this.pathRefreshes_ = PATH_REFRESHES;
         this.frameTextures_ = [];
         this.refreshes_ = [];
         this.lastDrawnAt_ = null;

@@ -178,7 +178,10 @@ const PF_SANE_MS = 1000;
 // picture, as Chrome's own video element does (36 ms), and one Mac is too few
 // to set a value for all of them. Safari does not get here: its frame times
 // are not trusted (PF_SANE_MS).
-const DISPLAY_LAG_S = (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) ? 0.027 : 0;
+// Firefox makes up its time differently (the next refresh, nsRefreshDriver::
+// RunVideoFrameCallbacks), so this is not for it: with it, its flat view was
+// 20 ms late on the Zenfone (studies/av-offset, zfffb, 2027-01-01).
+const DISPLAY_LAG_S = (typeof navigator !== 'undefined' && /Android.*Chrome\//.test(navigator.userAgent)) ? 0.027 : 0;
 const START_LEAD_S = 0.08;   // scheduling lead when starting a run
 // The page's sound delay is held to this either way. The measured gaps
 // between sound and picture at the screen are 0 to 80 ms (studies/av-offset

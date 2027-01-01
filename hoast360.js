@@ -52,7 +52,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf97';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf99';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -111,13 +111,14 @@ const FILTER_DELAY_S = 128 / 44100;
 // paints the picture early by the edit's net delay (1.6 to 2.0 s measured on
 // live joins; Chromium 537235698, reproduced at mse-edit-list-repro, fixed from
 // M159). This was first misread as a ~2 s delay on any Web Audio tap of an
-// MSE-fed element. Chromium engines get the segment-audio feed, which places
-// the audio by whatever part of that edit the engine does not apply, as
-// measured by EmptyEditProbe (SegmentAudioFeed). Firefox honours the edit list
-// and keeps the element path.
-// Other engines keep it too unless their own decoder fails the multichannel
-// probe in initialize(), as Safari's does; they take the feed with the WASM
-// decoder instead.
+// MSE-fed element. The segment-audio feed places the audio by whatever part of
+// that edit the engine does not apply, as measured by EmptyEditProbe
+// (SegmentAudioFeed). Until rf97 Firefox was left out. Every browser takes
+// it now: only a sound the player schedules itself can be held for the 360
+// view's picture (FrameRing.js), and without that Firefox, which honours the
+// edit list, had the sound 49 ms early there (studies/av-offset, ffbi,
+// 2027-01-01). An engine whose own decoder fails the multichannel probe in
+// initialize(), as Safari's does, decodes with WASM.
 // UA-only test: Firefox and WebKit Safari never carry "Chrome/", while every
 // Chromium build (Chrome, Brave, Edge, HeadlessChrome) does. window.chrome is
 // deliberately NOT required: headless Chromium omits it and would silently
@@ -193,8 +194,8 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
     // and FFmpeg will write once pull request 27030 or 27032 is merged. iOS
     // already answers true for "opus". The filter matches either spelling.
     // Read at manifest time, not here: _feedBackend is the owning instance's
-    // decision, and on the native backend and in Firefox the element's audio
-    // IS the programme and must stay.
+    // decision, and on the native backend the element's audio is what the
+    // programme falls back on, so it must stay.
     if (mediaPlayer.registerCustomCapabilitiesFilter) {
         mediaPlayer.registerCustomCapabilitiesFilter(function (rep) {
             const h = player.__hoast360;
@@ -1466,8 +1467,7 @@ export class HOAST360 {
             this._feedBackend = 'wasm';
         }
         this._useSegmentFeed = String(newMediaUrl).includes('.mpd')
-            && !qpEarly.has('legacyaudio')
-            && (IS_CHROMIUM || this._feedBackend === 'wasm');
+            && !qpEarly.has('legacyaudio');
         const wasmFeedPlanned = this._useSegmentFeed && this._feedBackend === 'wasm';
         if (!this.opusSupport && wasmFeedPlanned) {
             console.log('HOAST360: native Opus probe failed (' + (opus.diagnosis || 'no decode')
