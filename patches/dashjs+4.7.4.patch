@@ -1,5 +1,5 @@
 diff --git a/node_modules/dashjs/dist/dash.all.debug.js b/node_modules/dashjs/dist/dash.all.debug.js
-index 4ecc55a..ad4f3fa 100644
+index 4ecc55a..fa02853 100644
 --- a/node_modules/dashjs/dist/dash.all.debug.js
 +++ b/node_modules/dashjs/dist/dash.all.debug.js
 @@ -3903,6 +3903,9 @@ function Settings() {
@@ -163,11 +163,11 @@ index 4ecc55a..ad4f3fa 100644
 -    // Stop manifest update, ignore static manifest and signal end of dynamic stream to detect end of stream
 +    // Stop the manifest updates and signal the end of the dynamic stream. If enabled, apply the final static manifest so that duration, seekable range and segment information reflect the static MPD.
 +    // HOAST360 patch (backport of dash.js #5077, the fix for #4291, released in 5.2.1)
-+
  
-+    var currentManifest = manifestModel.getValue();
  
 -    if (manifestModel.getValue() && manifestModel.getValue().type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].DYNAMIC && manifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].STATIC) {
++    var currentManifest = manifestModel.getValue();
++
 +    if (currentManifest && currentManifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].DYNAMIC && manifest.type === _dash_constants_DashConstants__WEBPACK_IMPORTED_MODULE_6__["default"].STATIC) {
        eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_1__["default"].DYNAMIC_TO_STATIC);
 -      isUpdating = false;
@@ -681,7 +681,21 @@ index 4ecc55a..ad4f3fa 100644
        logger.debug('MediaSource attached to element.  Waiting on open...');
      }
  
-@@ -32261,7 +32534,33 @@ function StreamController() {
+@@ -31708,6 +31981,13 @@ function StreamController() {
+   function _startPlaybackEndedTimerInterval() {
+     if (!playbackEndedTimerInterval) {
+       playbackEndedTimerInterval = setInterval(function () {
++        // HOAST360 patch: an element with the loop attribute does not end, it starts again by itself once
++        // it reaches its own end. That is often some ms after the end of the last Period (the last audio
++        // packet is longer), and when this check fell in between, the clip was paused there for good.
++        var element = videoModel.getElement();
++
++        if (element && element.loop && getActiveStreamInfo().isLast) return;
++
+         if (!isStreamSwitchingInProgress && playbackController.getTimeToStreamEnd() <= 0 && !playbackController.isSeeking()) {
+           eventBus.trigger(_core_events_Events__WEBPACK_IMPORTED_MODULE_5__["default"].PLAYBACK_ENDED, {
+             'isLast': getActiveStreamInfo().isLast
+@@ -32261,7 +32541,33 @@ function StreamController() {
  
    function _handleMediaErrorDecode() {
      logger.warn('A MEDIA_ERR_DECODE occured: Resetting the MediaSource');
@@ -716,7 +730,7 @@ index 4ecc55a..ad4f3fa 100644
  
      activeStream.deactivate(false); // Reset MSE
  
-@@ -32269,6 +32568,29 @@ function StreamController() {
+@@ -32269,6 +32575,29 @@ function StreamController() {
  
      _openMediaSource(time, false, false);
    }
@@ -746,7 +760,7 @@ index 4ecc55a..ad4f3fa 100644
  
    function getActiveStreamInfo() {
      return activeStream ? activeStream.getStreamInfo() : null;
-@@ -32415,6 +32737,7 @@ function StreamController() {
+@@ -32415,6 +32744,7 @@ function StreamController() {
      isPaused = false;
      autoPlay = true;
      playbackEndedTimerInterval = null;
@@ -754,7 +768,7 @@ index 4ecc55a..ad4f3fa 100644
      firstLicenseIsFetched = false;
      supportsChangeType = false;
      preloadingStreams = [];
-@@ -52826,6 +53149,14 @@ function TextSourceBuffer(config) {
+@@ -52826,6 +53156,14 @@ function TextSourceBuffer(config) {
        }
  
        samplesInfo = boxParser.getSamplesInfo(bytes);
@@ -769,7 +783,7 @@ index 4ecc55a..ad4f3fa 100644
        var sequenceNumber = samplesInfo.lastSequenceNumber;
        var chunkStart = Math.trunc(chunk.start);
        var chunkEnd = Math.trunc(chunk.end);
-@@ -54982,6 +55313,19 @@ function BoxParser() {
+@@ -54982,6 +55320,19 @@ function BoxParser() {
      var moofBoxes = isoFile.getBoxes('moof'); // exactly one mfhd per moof
  
      var mfhdBoxes = isoFile.getBoxes('mfhd');
