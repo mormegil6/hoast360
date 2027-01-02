@@ -32,7 +32,7 @@ const PACE_MS = 3;
 
 export default class FrameRing {
     constructor() {
-        /** @type {{ media: number, at: number }[]} */
+        /** @type {{ media: number, at: number, found?: boolean }[]} */
         this.slots = [];
         /** @type {number[]} */
         this.order = [];        // the slots holding a frame, in the order they came
@@ -63,17 +63,43 @@ export default class FrameRing {
      * @param {number} media
      * @param {number} at
      * @param {boolean} [seeking]
+     * @param {boolean} [found] not named by the browser but worked out (UnnamedFrames.js)
      */
-    store(media, at, seeking) {
+    store(media, at, seeking, found) {
         if (this.passing) this.order.pop();
         this.passing = !!seeking && this.landing;
+        if (!found) {
+            const slot = this._correct(media, at);
+            if (slot >= 0) return slot;
+        }
         const last = this.newest();
         if (last && Math.abs(media - last.media) * 1000 < MIN_APART_MS) return -1;
         const slot = this._free(media, at);
         if (slot < 0) return -1;
-        this.slots[slot] = { media: media, at: at };
+        this.slots[slot] = { media: media, at: at, found: !!found };
         this.order.push(slot);
         return slot;
+    }
+
+    // The browser names a frame. Later ones that were worked out were not on
+    // yet, so their pictures are wrong. The frame itself, if it was worked out,
+    // may have been copied too early: returns its slot, to be copied again, or -1.
+    /**
+     * @param {number} media
+     * @param {number} at
+     */
+    _correct(media, at) {
+        for (let last = this.newest(); last && last.found && Math.abs(last.media - media) < 1; last = this.newest()) {
+            if (Math.abs(last.media - media) * 1000 < MIN_APART_MS) {
+                last.media = media;
+                last.at = at;
+                last.found = false;
+                return this.order[this.order.length - 1];
+            }
+            if (last.media < media) break;
+            this.order.pop();
+        }
+        return -1;
     }
 
     // An unused slot, or the oldest frame's once the one after it is on for

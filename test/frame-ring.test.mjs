@@ -131,3 +131,20 @@ test('while the element plays the sound itself, the newest frame', () => {
     const r = new FrameRing(); fill(r, 5, 25);
     assert.equal(byPage(r, 1165), 0.16);
 });
+
+// Frames Firefox does not name are worked out (UnnamedFrames.js) and may be wrong.
+test('a frame that was worked out and is named after all is copied again into its slot', () => {
+    const r = new FrameRing(); fill(r, 3, 30);
+    const slot = r.store(3 / 30, 1100, false, true);
+    assert.equal(r.store(3 / 30 + 0.0004, 1104), slot);
+    assert.deepEqual(r.order.map((s) => r.slots[s].found), [false, false, false, false]);
+    assert.equal(r.store(3 / 30 + 0.0004, 1104), -1, 'named twice: nothing to do');
+});
+
+test('a named frame throws out later ones that were worked out', () => {
+    const r = new FrameRing(); fill(r, 3, 30);
+    r.store(3 / 30, 1100, false, true); r.store(4 / 30, 1133, false, true);
+    const slot = r.store(3 / 30, 1140);
+    assert.deepEqual(r.order.map((s) => Math.round(r.slots[s].media * 30)), [0, 1, 2, 3]);
+    assert.equal(r.order[3], slot);
+});

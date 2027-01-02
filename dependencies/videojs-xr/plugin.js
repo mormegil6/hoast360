@@ -34,6 +34,7 @@ import CanvasPlayerControls from './canvas-player-controls';
 import { isMobileTabletVRDevice } from '../UserAgentChecker.js';
 import PresentationDelay from '../PresentationDelay.js';
 import FrameRing, { LEAD_S } from '../FrameRing.js';
+import UnnamedFrames from '../UnnamedFrames.js';
 import './big-vr-play-button';
 import './cardboard-button';
 import './plugin.css';
@@ -69,6 +70,10 @@ const PATH_REFRESHES = typeof navigator !== 'undefined' && /Android.*Firefox\//.
 // the copy only as far as now (HTMLMediaElement::GetCurrentImage). To be removed
 // when Mozilla bug 2113363 is fixed (TEMPORARY-FIXES.md).
 const COPIES_LAG = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
+// Firefox names at most 25 frames a second; the 360 view finds the others itself
+// (../UnnamedFrames.js). To be removed when Mozilla bug 1935256 is fixed
+// (TEMPORARY-FIXES.md).
+const NAMES_TOO_FEW = COPIES_LAG;
 
 class Xr extends Plugin {
 
@@ -356,11 +361,13 @@ class Xr extends Plugin {
     dropFrames_() {
         this.frames_.clear();
         this.named_ = null;
+        if (this.unnamed_) this.unnamed_.clear();
     }
 
     // The element names a new frame: copied at once, or where its picture
     // cannot be had before the frame is on (COPIES_LAG), as soon as it is.
     frameCame_(now, metadata) {
+        if (this.unnamed_) this.unnamed_.name(metadata.mediaTime, metadata.expectedDisplayTime, metadata.presentationTime, metadata.presentedFrames);
         if (this.copiesLag_ && metadata.expectedDisplayTime > metadata.presentationTime) {
             this.takeNamed_(now);
             this.named_ = { now: now, metadata: metadata };
@@ -377,13 +384,21 @@ class Xr extends Plugin {
         this.storeFrame_(f.now, f.metadata);
     }
 
+    // Copies a frame the element shows without having named it (NAMES_TOO_FEW).
+    takeUnnamed_(at, refresh) {
+        const el = this.getVideoEl_();
+        if (this.standing_ || el.paused || el.seeking || el.playbackRate !== 1 || el.readyState < el.HAVE_FUTURE_DATA) { this.unnamed_.clear(); return; }
+        const f = this.unnamed_.due(at, refresh);
+        if (f && f.mediaTime < el.duration) this.storeFrame_(at, f, false, true);
+    }
+
     // Copies the element's new frame into a texture of its own.
-    storeFrame_(now, metadata, provisional) {
+    storeFrame_(now, metadata, provisional, found) {
         this.standing_ = false;
         if (!this.canvasShown_()) { this.dropFrames_(); return; }
         // Safari gives the frame's time on another clock (WebKit bug 336220): the callback's own then
         const edt = metadata.expectedDisplayTime;
-        const slot = this.frames_.store(metadata.mediaTime, Math.abs(edt - now) < 1000 ? edt : now, provisional || this.getVideoEl_().seeking);
+        const slot = this.frames_.store(metadata.mediaTime, Math.abs(edt - now) < 1000 ? edt : now, provisional || this.getVideoEl_().seeking, found);
         if (slot < 0) return;
         if (!this.frameTextures_.length) this.videoTexture.dispose();     // no longer needed
         if (!this.frameTextures_[slot]) this.frameTextures_[slot] = this.videoTexture_(THREE.Texture);
@@ -407,6 +422,7 @@ class Xr extends Plugin {
         if (this.lastDrawnAt_ !== null) this.refreshes_ = this.refreshes_.concat(passed).slice(-31);
         this.lastDrawnAt_ = at;
         const refresh = this.refreshes_.slice().sort((a, b) => a - b)[this.refreshes_.length >> 1] || 0;
+        if (this.unnamed_) this.takeUnnamed_(at, refresh);
         const el = this.getVideoEl_();
         // Back on a view that was hidden, with the element paused: no frame may
         // be reported any more. The element's picture is taken, until one is.
@@ -502,6 +518,7 @@ class Xr extends Plugin {
         this.frames_ = new FrameRing();
         this.named_ = null;
         this.copiesLag_ = COPIES_LAG;
+        this.unnamed_ = NAMES_TOO_FEW ? new UnnamedFrames() : null;
         this.pathRefreshes_ = PATH_REFRESHES;
         this.frameTextures_ = [];
         this.refreshes_ = [];

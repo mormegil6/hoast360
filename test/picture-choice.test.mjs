@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 
-const REAL = /(FrameRing|PresentationDelay|plugin)\.js$/;
+const REAL = /(FrameRing|UnnamedFrames|PresentationDelay|plugin)\.js$/;
 registerHooks({
     resolve: (specifier, context, next) => (REAL.test(specifier) || specifier.startsWith('node:') || /\.test\.mjs/.test(specifier) ? next(specifier, context) : { url: 'standin:' + specifier, shortCircuit: true }),
     load: (url, context, next) => (url.startsWith('standin:') ? { format: 'module', shortCircuit: true, source: `
@@ -17,6 +17,7 @@ registerHooks({
 globalThis.document = globalThis.document || {};
 const { default: Xr } = await import('../dependencies/videojs-xr/plugin.js');
 const { default: FrameRing } = await import('../dependencies/FrameRing.js');
+const { default: UnnamedFrames } = await import('../dependencies/UnnamedFrames.js');
 
 const REFRESH = 1000 / 60;
 class View {
@@ -96,6 +97,43 @@ test('a frame named just before a seek is not shown after it', () => {
     v.seek(50, () => { v.draw(2 * REFRESH); }); v.frame(50); v.draw(100);
     assert.equal(v.drawn, 50);
     assert.ok(v.x.frames_.order.every((s) => v.x.frames_.slots[s].media >= 50));
+});
+
+// Firefox names 25 frames a second: here every sixth of 30 is not named.
+test('a frame that is not named is copied too, and a paused or faster video is left alone', () => {
+    const play = (o) => {
+        const v = new View({ playbackRate: 1, ...o }), media = [], store = v.x.storeFrame_; v.x.copiesLag_ = true; v.x.unnamed_ = new UnnamedFrames();
+        v.x.storeFrame_ = function (now, m, p) { media.push(Math.round(m.mediaTime * 30)); store.call(this, now, m, p); };
+        for (let i = 0; i < 90; i++) {
+            v.el.picture = i / 30;
+            if (i % 6 !== 5) v.x.frameCame_(v.t, { mediaTime: i / 30, presentationTime: v.t, expectedDisplayTime: v.t, presentedFrames: i + 1 });
+            v.draw(2 * REFRESH - 0.01);
+            v.x.frames_.order.forEach((s) => assert.ok(Math.abs(v.x.frameTextures_[s].shows - v.x.frames_.slots[s].media) < 1e-6));
+        }
+        return media.filter((m) => m > 20 && m % 6 === 5).length;
+    };
+    assert.equal(play(), 12);           // 23, 29 ... 89
+    assert.equal(play({ playbackRate: 2 }), 0);
+    assert.equal(play({ paused: true }), 0);
+});
+
+// The video falls 60 ms behind without a pause, and no callback says so.
+test('after a short hitch of the video the pictures are right again within three callbacks', () => {
+    const v = new View({ playbackRate: 1 }), begins = (i) => v0 + i * 100 / 3 + (i >= 60 ? 60 : 0), v0 = v.t + 5, wrong = [];
+    v.x.copiesLag_ = true; v.x.unnamed_ = new UnnamedFrames();
+    const on = (t) => { let i = 0; while (begins(i + 1) <= t) i++; return i; };
+    for (let t = v.t + 11, upd = t, last = -1; t < 5000; t += REFRESH) {
+        v.t = t; v.el.picture = on(t) / 30;
+        if (t >= upd) {
+            upd += 40;
+            const i = on(t + REFRESH);
+            if (i > last) v.x.frameCame_(t, { mediaTime: i / 30, presentationTime: t, expectedDisplayTime: i > on(t) ? t + REFRESH : t, presentedFrames: i + 1 });
+            last = i;
+        }
+        v.x.chooseFrame_(t);
+        if (v.x.frames_.order.some((s) => Math.abs(v.x.frameTextures_[s].shows - v.x.frames_.slots[s].media) > 1e-6)) wrong.push(t);
+    }
+    assert.ok(!wrong.length || wrong[wrong.length - 1] - wrong[0] < 250, `wrong from ${wrong[0]} to ${wrong[wrong.length - 1]}`);
 });
 
 // Firefox on Android reports no presentation time, and its path to the screen
