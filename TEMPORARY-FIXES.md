@@ -22,7 +22,7 @@ The player uses dash.js 4.7.4 with [patches/dashjs+4.7.4.patch](patches/dashjs+4
 | A segment that a manifest update adds is requested up to 500 ms late | None yet | Not reported yet |
 | A looping clip can be paused for good at its end | None yet. [#5196](https://github.com/Dash-Industry-Forum/dash.js/pull/5196) changes the same check but does not cover this case | Not reported yet |
 
-The patch also makes the player prefer MediaSource where Safari has both it and ManagedMediaSource. That is a choice of this player, so it has no end date. It also disables remote playback before it attaches a ManagedMediaSource, where dash.js does so straight after. Safari 27.3 opens the source either way, so this can be dropped with the next change to the patch.
+The patch also makes the player prefer MediaSource where Safari has both it and ManagedMediaSource. That is a choice of this player, so it has no end date.
 
 ## Browsers
 
