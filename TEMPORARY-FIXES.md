@@ -29,7 +29,7 @@ The patch also makes the player prefer MediaSource where Safari has both it and 
 
 | Browser and fault | What the player does | Where | When it can go |
 |---|---|---|---|
-| Firefox: a frame is reported up to one refresh before a copy of the video shows it | Copies such a frame at the time Firefox gives for it | `COPIES_LAG` in `dependencies/videojs-xr/plugin.js` | When `testcase.html` of the bug report shows no difference. Not reported yet |
+| Firefox: a frame is reported up to one refresh before a copy of the video shows it ([Mozilla 2113363](https://bugzilla.mozilla.org/show_bug.cgi?id=2113363)) | Copies such a frame at the time Firefox gives for it | `COPIES_LAG` in `dependencies/videojs-xr/plugin.js` | When that bug is fixed and its `testcase.html` shows no difference |
 | Firefox: a page is not told when the viewer opens Firefox's own picture-in-picture window | Nothing. The sound is 120 ms late in that window. The player's own picture-in-picture button is not affected | `_canvasShown` in `hoast360.js` | When `document.pictureInPictureElement` is set for that window too. Not reported yet |
 | Firefox on Android does not report when a drawing reaches the screen | Counts three screen refreshes | `PATH_REFRESHES` in `plugin.js` | When Firefox supports Element Timing with `presentationTime`. The player then uses the reported time by itself; measure it once, because it may be an estimate |
 | Safari and desktop Firefox do not report it either | Uses 34 ms | `PATH_MS` in `plugin.js` | The same, for each browser |

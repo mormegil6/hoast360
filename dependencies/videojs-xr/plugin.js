@@ -67,7 +67,7 @@ const PATH_REFRESHES = typeof navigator !== 'undefined' && /Android.*Firefox\//.
 // so and none of 1097 others, in Firefox 163 with numbered frames. The callback
 // looks as far as the next refresh (HTMLVideoElement::WillFireVideoFrameCallbacks),
 // the copy only as far as now (HTMLMediaElement::GetCurrentImage). To be removed
-// when a Firefox release gives the reported frame (TEMPORARY-FIXES.md).
+// when Mozilla bug 2113363 is fixed (TEMPORARY-FIXES.md).
 const COPIES_LAG = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
 
 class Xr extends Plugin {
