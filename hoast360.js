@@ -40,6 +40,7 @@ import HOASTRotator from './dependencies/HoastRotator.js';
 import AmbisonicNormalisation from './dependencies/AmbisonicNormalisation.js';
 import SegmentAudioFeed from './dependencies/SegmentAudioFeed.js';
 import { isMobileTabletVRDevice } from './dependencies/UserAgentChecker.js';
+import { markOpenGopKeyframes } from './dependencies/OpenGopKeyframes.js';
 import { probeOpusSupport, CHROME_OPUS_HELP_URL } from './dependencies/OpusProbe.js';
 import './css/video-js.css';
 import './css/hoast360.css';
@@ -52,7 +53,7 @@ import './css/hoast360.css';
 // gives an explicit liveDelay precedence over the MPD's
 // suggestedPresentationDelay; the setting is ignored for static (VOD) MPDs.
 const LIVE_DELAY_S = 30;
-const BUILD_TAG = 'rf100';  // diagnostic badge + gl.maxTextureSize. A hand-set
+const BUILD_TAG = 'rf101';  // diagnostic badge + gl.maxTextureSize. A hand-set
                             // label, not the cache key: index.html's ?v= is a
                             // hash of the bundle. The build stamp that identifies
                             // the exact build is window.HOAST360_BUILD, which is
@@ -124,6 +125,8 @@ const FILTER_DELAY_S = 128 / 44100;
 // fall back to the legacy path in test harnesses.
 const IS_CHROMIUM = typeof navigator !== 'undefined' && /Chrome\//.test(navigator.userAgent);
 const IS_FIREFOX = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
+// every browser on an iPhone too
+const IS_WEBKIT = typeof navigator !== 'undefined' && !IS_CHROMIUM && !IS_FIREFOX && /AppleWebKit\//.test(navigator.userAgent);
 
 // An on/off item the page adds to the settings menu (the cog), above the
 // picture qualities: addSettingsToggle(). A menuitemcheckbox, so screen
@@ -202,6 +205,13 @@ videojs.Html5DashJS.hook('beforeinitialize', function (player, mediaPlayer) {
             if (!h || !h._useSegmentFeed || h._feedBackend !== 'wasm') return true;
             return !/^\s*opus\b/i.test((rep && rep.codecs) || '');
         });
+    }
+    if (mediaPlayer.on && IS_WEBKIT) {
+        // before dash.js's own listener (priority 0), which hands the segment on
+        mediaPlayer.on('fragmentLoadingCompleted', function (e) {
+            if (!e || !e.request || e.request.mediaType !== 'video' || !(e.response instanceof ArrayBuffer)) return;
+            try { e.response = markOpenGopKeyframes(e.response); } catch (err) { /* a damaged segment: the browser judges it */ }
+        }, null, { priority: 5000 });
     }
     if (mediaPlayer.on) {
         mediaPlayer.on('streamInitialized', function () {
