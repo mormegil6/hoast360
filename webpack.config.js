@@ -77,6 +77,10 @@ const config = {
         new (require('webpack').DefinePlugin)({
             __HOAST_BUILD__: JSON.stringify(BUILD),
             __OPUS_DECODER_FILE__: JSON.stringify(OPUS_DECODER_FILE),
+            // webpack would write the folder of the build machine into the bundle.
+            // Only the node branch of WasmOpusBackend.js reads it, and node runs the
+            // source file.
+            'import.meta.url': JSON.stringify('file:///hoast360/dependencies/WasmOpusBackend.js'),
         }),
         new ESLintPlugin({
             // vendored third-party code (the videojs-xr fork) is not linted
