@@ -20,10 +20,9 @@ The player uses dash.js 4.7.4 with [patches/dashjs+4.7.4.patch](patches/dashjs+4
 | The same gap is jumped twice in WebKit, the second time backwards | [#5350](https://github.com/Dash-Industry-Forum/dash.js/pull/5350) | Open |
 | Play pressed some time after the page opened waits for the next manifest refresh | [#5186](https://github.com/Dash-Industry-Forum/dash.js/pull/5186) changes when the manifest is refreshed before Play | Open. Repeat the late Play test with it before removing |
 | A segment that a manifest update adds is requested up to 500 ms late | None yet | Not reported yet |
-| A looping clip can be paused for good at its end | None yet | Not reported yet |
-| Remote playback is disabled only after the ManagedMediaSource is attached, but WebKit needs it before | None yet | Not reported yet |
+| A looping clip can be paused for good at its end | None yet. [#5196](https://github.com/Dash-Industry-Forum/dash.js/pull/5196) changes the same check but does not cover this case | Not reported yet |
 
-The patch also makes the player prefer MediaSource where Safari has both it and ManagedMediaSource. That is a choice of this player, so it has no end date.
+The patch also makes the player prefer MediaSource where Safari has both it and ManagedMediaSource. That is a choice of this player, so it has no end date. It also disables remote playback before it attaches a ManagedMediaSource, where dash.js does so straight after. Safari 27.3 opens the source either way, so this can be dropped with the next change to the patch.
 
 ## Browsers
 
