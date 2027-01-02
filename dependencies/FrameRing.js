@@ -55,7 +55,8 @@ export default class FrameRing {
     }
 
     // Takes a new frame: its media time and the page time the element shows it
-    // at. Returns the slot to copy the picture into, or -1 to leave it out.
+    // at. Returns the slot to copy the picture into, or -1 to leave it out. One
+    // that was worked out may come again, for a better copy.
     // One that comes while the element is still seeking may be the last of the
     // place left (Chrome delivers it 2 ms into the seek), and nothing in it says
     // so for certain: it is kept until the next one comes, and no longer.
@@ -73,6 +74,10 @@ export default class FrameRing {
             if (slot >= 0) return slot;
         }
         const last = this.newest();
+        if (found && last && Math.abs(last.media - media) < 1) {
+            if (Math.abs(last.media - media) * 1000 < MIN_APART_MS) return this.order[this.order.length - 1];
+            if (media < last.media) return -1;
+        }
         if (last && Math.abs(media - last.media) * 1000 < MIN_APART_MS) return -1;
         const slot = this._free(media, at);
         if (slot < 0) return -1;

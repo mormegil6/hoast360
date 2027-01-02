@@ -15,6 +15,8 @@ registerHooks({
         export class Texture {} export const buildMovieScreens = null, normalizeProjection = null, isHalfSphere = null, isMobileTabletVRDevice = null;` } : next(url, context)),
 });
 globalThis.document = globalThis.document || {};
+let clock = null;           // the page's time in the test that runs, for copies
+performance.now = () => clock.t;
 const { default: Xr } = await import('../dependencies/videojs-xr/plugin.js');
 const { default: FrameRing } = await import('../dependencies/FrameRing.js');
 const { default: UnnamedFrames } = await import('../dependencies/UnnamedFrames.js');
@@ -23,6 +25,7 @@ const REFRESH = 1000 / 60;
 class View {
     constructor(o) {
         this.t = 1000;
+        clock = this;
         this.el = Object.assign({ HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, readyState: 4, paused: false, ended: false, seeking: false, loop: false, duration: 100, currentTime: 0 }, o);
         this.x = Object.assign(Object.create(Xr.prototype), {
             initialized_: true, xrActive: false, frames_: new FrameRing(), frameTextures_: [], refreshes_: [], lastDrawnAt_: null, standing_: false,
@@ -103,14 +106,15 @@ test('a frame named just before a seek is not shown after it', () => {
 test('a frame that is not named is copied too, and a paused or faster video is left alone', () => {
     const play = (o) => {
         const v = new View({ playbackRate: 1, ...o }), media = [], store = v.x.storeFrame_; v.x.copiesLag_ = true; v.x.unnamed_ = new UnnamedFrames();
-        v.x.storeFrame_ = function (now, m, p) { media.push(Math.round(m.mediaTime * 30)); store.call(this, now, m, p); };
+        v.x.storeFrame_ = function (now, m, p, found) { media.push(Math.round(m.mediaTime * 30)); store.call(this, now, m, p, found); };
         for (let i = 0; i < 90; i++) {
             v.el.picture = i / 30;
             if (i % 6 !== 5) v.x.frameCame_(v.t, { mediaTime: i / 30, presentationTime: v.t, expectedDisplayTime: v.t, presentedFrames: i + 1 });
             v.draw(2 * REFRESH - 0.01);
-            v.x.frames_.order.forEach((s) => assert.ok(Math.abs(v.x.frameTextures_[s].shows - v.x.frames_.slots[s].media) < 1e-6));
+            // the newest may still get a better copy
+            v.x.frames_.order.slice(0, -1).forEach((s) => assert.ok(Math.abs(v.x.frameTextures_[s].shows - v.x.frames_.slots[s].media) < 1e-6));
         }
-        return media.filter((m) => m > 20 && m % 6 === 5).length;
+        return new Set(media.filter((m) => m > 20 && m % 6 === 5)).size;
     };
     assert.equal(play(), 12);           // 23, 29 ... 89
     assert.equal(play({ playbackRate: 2 }), 0);

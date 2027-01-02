@@ -7,16 +7,26 @@
 // length of a frame and when each one begins, and with that the 360 view can
 // copy the others while they are on.
 //
-// To be removed when that bug is fixed (TEMPORARY-FIXES.md). A browser that
-// names every frame leaves nothing to do here.
+// The element changes its picture when its own clock says so, between two
+// refreshes of the screen, and that moment wanders by some milliseconds
+// (EDGE_MS). A copy made close to it may hold the frame before or after. So a
+// frame copied near its beginning or end is copied again at the next drawing,
+// if that one is further inside the frame's time. Where many frames last for
+// one drawing only, as at 60 fps on a 60 or 90 Hz screen, there is no second
+// chance, and the frames are taken one after another.
+//
+// To be removed when that bug is fixed (TEMPORARY-FIXES.md).
 //
 // Times are page times in milliseconds, media times in seconds.
 
-const KEEP = 12;                // named frames looked back at, about half a second
+const KEEP = 96;                // named frames looked back at for their beginning, about four seconds
+const RATE_KEEP = 12;           // and for their length, which can be odd just after play(): half a second
 const ENOUGH = 6;
 const SAME_MS = 2.5;            // media times may be rounded to 1 ms (RTMP), so lengths differ by up to 2
-const STEP_MS = 100;            // a larger change of phase is a stall, not the callback's own delay
-const MAX_AHEAD = 3;            // 40 ms at 60 fps; more in a row is a video that stands still
+const STEP_MS = 100;            // a larger change of phase is a stall
+const EDGE_MS = 8;              // measured on a OnePlus 5T, 3300 numbered frames
+const TWICE = 1.75;             // refreshes a frame must last to be copied again
+const MAX_AHEAD = 3.5;          // in frames, 40 ms at 60 fps; more in a row is a video that stands still
 
 export default class UnnamedFrames {
     constructor() {
@@ -25,21 +35,51 @@ export default class UnnamedFrames {
 
     // after a seek or a pause the frames begin at other times
     clear() {
-        /** @type {{ media: number, presented: number, phase: number, length: number }[]} */
+        /** @type {{ media: number, presented: number, after: number, by: number, length: number }[]} */
         this.named = [];
-        this.last = 0;          // media time of the newest frame, named or not
-        /** @type {{ mediaTime: number, expectedDisplayTime: number, until: number }|null} */
-        this.before = null;     // on the element now, before a frame named ahead of its time
+        this.until = 0;         // the newest named frame is on from this page time
+        /** @type {{ media: number, inside: number }[]} */
+        this.copies = [];       // the last frames copied, and how far inside their time
+        this.once = false;      // a frame lasts for one drawing only
     }
 
     // The length of a frame in ms, or 0 while it is not known or not constant.
     _length() {
-        const known = this.named.filter((f) => f.length > 0);
+        const recent = this.named.slice(-RATE_KEEP), known = recent.filter((f) => f.length > 0);
         if (known.length < ENOUGH) return 0;
         const lengths = known.map((f) => f.length);
         if (Math.max.apply(null, lengths) - Math.min.apply(null, lengths) > SAME_MS) return 0;
-        const a = this.named[0], b = this.named[this.named.length - 1];
+        const a = recent[0], b = recent[recent.length - 1];
         return (b.media - a.media) * 1000 / (b.presented - a.presented);
+    }
+
+    // Page time minus media time at a frame's beginning. Every named frame had
+    // begun by one time and not before another: the middle of what all allow,
+    // and how far off that may be.
+    /** @param {number} length */
+    _phase(length) {
+        const by = Math.min.apply(null, this.named.map((f) => f.by));
+        const after = Math.max.apply(null, this.named.map((f) => Math.max(f.after, f.by - length)));
+        return { at: (by + after) / 2, off: Math.abs(by - after) / 2 + EDGE_MS };
+    }
+
+    // How far inside a frame's time `now` is.
+    /**
+     * @param {number} media
+     * @param {number} now
+     * @param {number} length
+     */
+    _inside(media, now, length) {
+        const since = now - this._phase(length).at - media * 1000;
+        return Math.min(since, length - since);
+    }
+
+    /**
+     * @param {number} media
+     * @param {number} length
+     */
+    _copy(media, length) {
+        return this.copies.filter((c) => Math.abs(c.media - media) * 1000 < length / 2)[0];
     }
 
     // The browser names a frame: its media time, the page time it is on at, the
@@ -52,54 +92,90 @@ export default class UnnamedFrames {
      * @param {number} presented
      */
     name(media, at, now, presented) {
-        const phase = at - media * 1000;
+        const by = at - media * 1000, after = at > now ? now - media * 1000 : -Infinity;
         let last = this.named[this.named.length - 1];
-        if (last && (media <= last.media || presented <= last.presented || Math.abs(phase - last.phase) > STEP_MS)) {
+        if (last && (media <= last.media || presented <= last.presented || Math.abs(by - last.by) > STEP_MS)) {
             this.clear();
             last = undefined;
         }
         const length = last ? (media - last.media) * 1000 / (presented - last.presented) : 0;
-        this.named = this.named.concat({ media: media, presented: presented, phase: phase, length: length }).slice(-KEEP);
-        const known = this._length(), ahead = at > now;
-        this.before = null;
-        if (known && ahead && media * 1000 - known > this.last * 1000 + known / 2)
-            this.before = { mediaTime: media - known / 1000, expectedDisplayTime: now, until: at };
-        // The video may fall behind by less than STEP_MS. This frame, or the one
-        // after it, is then not on at a time it should have been by the phases
-        // from before, and these are forgotten.
-        const earliest = now - media * 1000 - (ahead ? 0 : known) - 1;
-        if (known) this.named = this.named.filter((f) => f.phase >= earliest);
-        // a frame taken for one after this was not on either
-        this.last = media;
+        this.named = this.named.concat({ media: media, presented: presented, after: after, by: by, length: length }).slice(-KEEP);
+        this.until = at;
+        // one copied as a later frame was not that one
+        this.copies = this.copies.filter((c) => c.media < media + 0.002);
+        const known = this._length();
+        if (!known) return;
+        // The video may fall behind, or catch up, by less than STEP_MS. What
+        // the frames before say about the phase is then past.
+        const from = Math.max(after, by - known);
+        this.named = this.named.filter((f) => f.by >= from - EDGE_MS && Math.max(f.after, f.by - known) <= by + EDGE_MS);
     }
 
-    // The frame to copy in a drawing at page time `now`, or null. It is taken as
-    // late as is safe: a callback may still name it, and after a delay of the
-    // video or of its decoder it is on later than it should be. FrameRing.js
-    // corrects the copy if the browser names the frame after all.
+    // The frame on the element at page time `now`, in the drawing of the refresh
+    // at `drawn`, if a copy of it is wanted, else null. FrameRing.js corrects the
+    // copy if the browser names the frame after all.
     /**
      * @param {number} now
+     * @param {number} drawn
      * @param {number} refresh ms between drawings
      * @returns {{ mediaTime: number, expectedDisplayTime: number }|null}
      */
-    due(now, refresh) {
-        const before = this.before;
-        this.before = null;
-        if (before && now < before.until - 1) return before;
+    due(now, drawn, refresh) {
         const length = this._length();
         if (!length) return null;
-        // a callback comes at the frame's first refresh or later, never before
-        const phase = Math.min.apply(null, this.named.map((f) => f.phase));
+        this.once = length < TWICE * refresh;
+        const newest = this.named[this.named.length - 1].media * 1000, phase = this._phase(length).at;
+        // the browser has said whether the newest named one is on yet
+        const ahead = drawn < this.until - 1;
+        if (this.once && !ahead) return this._next(drawn, refresh, length);
+        const n = ahead ? -1 : Math.max(Math.floor((now - phase - newest) / length), 0);
+        const media = (newest + n * length) / 1000;
+        if (n > MAX_AHEAD || (this.once ? this._copy(media, length) : !this.wanted(media, now))) return null;
+        return { mediaTime: media, expectedDisplayTime: phase + media * 1000 };
+    }
+
+    // The frame after the last one copied or named, once its time has come.
+    /**
+     * @param {number} drawn
+     * @param {number} refresh
+     * @param {number} length
+     */
+    _next(drawn, refresh, length) {
         const newest = this.named[this.named.length - 1].media;
+        // a callback comes at the frame's first refresh or later, never before
+        const phase = Math.min.apply(null, this.named.slice(-RATE_KEEP).map((f) => f.by));
+        let media = this.copies.reduce((a, c) => Math.max(a, c.media), newest);
         for (;;) {
-            const media = this.last + length / 1000, at = phase + media * 1000;
-            if (media - newest > (MAX_AHEAD + 0.5) * length / 1000) return null;
-            // The phase is up to one refresh late, so one before the last
-            // drawing in the frame's time. The clocks are rounded to 1 ms.
-            if (now < Math.max(at, at + length - 2 * refresh) - 1) return null;
-            this.last = media;
-            if (now < at + length - refresh / 2) return { mediaTime: media, expectedDisplayTime: at };
+            media += length / 1000;
+            const at = phase + media * 1000;
+            if (media - newest > MAX_AHEAD * length / 1000 || drawn < at - 1) return null;
+            if (drawn < at + length - refresh / 2) return { mediaTime: media, expectedDisplayTime: at };
             // its time has passed with no drawing in it: the one after, perhaps
         }
+    }
+
+    // Whether to copy a frame at page time `now`: there is no copy of it, or one
+    // made near its beginning or end, and this one would be further inside.
+    /**
+     * @param {number} media
+     * @param {number} now
+     */
+    wanted(media, now) {
+        const length = this._length();
+        if (!length || this.once) return true;
+        const copy = this._copy(media, length);
+        return !copy || (copy.inside < this._phase(length).off && this._inside(media, now, length) > copy.inside);
+    }
+
+    // A frame has been copied at page time `now`.
+    /**
+     * @param {number} media
+     * @param {number} now
+     */
+    copied(media, now) {
+        const length = this._length();
+        if (!length) return;
+        this.copies = this.copies.filter((c) => Math.abs(c.media - media) * 1000 >= length / 2)
+            .concat({ media: media, inside: this._inside(media, now, length) }).slice(-4);
     }
 }

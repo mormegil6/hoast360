@@ -388,7 +388,8 @@ class Xr extends Plugin {
     takeUnnamed_(at, refresh) {
         const el = this.getVideoEl_();
         if (this.standing_ || el.paused || el.seeking || el.playbackRate !== 1 || el.readyState < el.HAVE_FUTURE_DATA) { this.unnamed_.clear(); return; }
-        const f = this.unnamed_.due(at, refresh);
+        // the element may have moved on since the refresh began
+        const f = this.unnamed_.due(performance.now(), at, refresh);
         if (f && f.mediaTime < el.duration) this.storeFrame_(at, f, false, true);
     }
 
@@ -397,9 +398,13 @@ class Xr extends Plugin {
         this.standing_ = false;
         if (!this.canvasShown_()) { this.dropFrames_(); return; }
         // Safari gives the frame's time on another clock (WebKit bug 336220): the callback's own then
-        const edt = metadata.expectedDisplayTime;
-        const slot = this.frames_.store(metadata.mediaTime, Math.abs(edt - now) < 1000 ? edt : now, provisional || this.getVideoEl_().seeking, found);
-        if (slot < 0) return;
+        const edt = metadata.expectedDisplayTime, media = metadata.mediaTime;
+        const last = this.frames_.newest(), t = performance.now();
+        // a copy made further inside the frame's time is the better one (UnnamedFrames.js)
+        const keep = this.unnamed_ && last && Math.abs(last.media - media) < 0.002 && !this.unnamed_.wanted(media, t);
+        const slot = this.frames_.store(media, Math.abs(edt - now) < 1000 ? edt : now, provisional || this.getVideoEl_().seeking, found);
+        if (slot < 0 || keep) return;
+        if (this.unnamed_) this.unnamed_.copied(media, t);
         if (!this.frameTextures_.length) this.videoTexture.dispose();     // no longer needed
         if (!this.frameTextures_[slot]) this.frameTextures_[slot] = this.videoTexture_(THREE.Texture);
         this.frameTextures_[slot].needsUpdate = true;
